@@ -102,7 +102,8 @@ $ lest run unit --watch
 Watch mode is graph-driven, not glob-driven. Saving a file invalidates its
 content hash; the inverted require graph then yields exactly the specs whose
 transitive requires touched it, and only those re-run. Watching is debounced,
-hidden files are ignored (except `.luaurc` and `.config.luau`, which affect resolution), and
+hidden files are ignored (except `.luaurc` and `.config.luau`, which affect
+resolution; configured `[place] rojo` project files are watched too), and
 `cloud`, `studio`, and `gargantuan` suites are always excluded — the fast loop never waits on a network round-trip or an engine boot.
 
 At startup and after every pass, a dim banner marks the loop as alive:

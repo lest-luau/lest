@@ -40,7 +40,9 @@ run.
 
 It has no `@lune/*`, no `@lute/*`, no `@zune/*`, and no engine APIs. A spec that requires one
 fails with a message naming the backend that has it, rather than a confusing
-resolution error.
+resolution error. When `[place] rojo` is configured, `native` resolves
+`@game/...` requires (and `.luaurc`/`.config.luau` aliases targeting
+`@game/...`) through the Rojo project tree onto disk.
 
 ## lune / lute / zune
 

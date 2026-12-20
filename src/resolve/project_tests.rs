@@ -575,3 +575,27 @@ fn explicit_classname_overrides_inferred_folder() {
         "Configuration"
     );
 }
+
+#[test]
+fn optional_path_maps_when_present_and_omits_when_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "src/present.luau", "return {}\n");
+    write(
+        dir.path(),
+        "default.project.json",
+        r#"{
+            "tree": {
+                "ReplicatedStorage": {
+                    "Present": { "$path": { "optional": "src/present.luau" } },
+                    "Absent": { "$path": { "optional": "src/missing.luau" } }
+                }
+            }
+        }"#,
+    );
+    let m = model(dir.path());
+    assert_eq!(
+        node(&m, &["ReplicatedStorage", "Present"]).class_name,
+        "ModuleScript"
+    );
+    assert!(m.node_at(&["ReplicatedStorage", "Absent"]).is_none());
+}

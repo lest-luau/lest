@@ -39,6 +39,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 /// Whether the host filesystem treats paths case-insensitively. Cache keys are
 /// case-folded on such hosts so differently-cased spellings share one key.
@@ -88,6 +89,18 @@ pub enum ResolveError {
     InvalidSelf {
         spec: String,
     },
+    /// `@game` or an alias targeting `@game/...` was used without a Rojo
+    /// project configured via `[place] rojo`.
+    GameAliasWithoutProject {
+        spec: String,
+    },
+    /// A `@game/...` path was malformed, climbed above the DataModel root,
+    /// did not exist in the Rojo project, or did not point at a `ModuleScript`
+    /// backed by a file on disk.
+    InvalidGamePath {
+        spec: String,
+        reason: String,
+    },
     /// An alias config (`.luaurc` or `.config.luau`) on the lookup path could
     /// not be read, parsed, or evaluated — or a directory holds both, which
     /// the Luau config RFC forbids.
@@ -123,12 +136,19 @@ impl fmt::Display for ResolveError {
             ),
             ResolveError::UnknownAlias { spec } => write!(
                 f,
-                "cannot resolve require(\"{spec}\"): unknown alias — not a runtime builtin (@lune/*, @lute/*), not @self, and no `.luaurc` or `.config.luau` up the tree defines it"
+                "cannot resolve require(\"{spec}\"): unknown alias — not a runtime builtin (@lune/*, @lute/*, @zune/*), not @self, and no `.luaurc` or `.config.luau` up the tree defines it"
             ),
             ResolveError::InvalidSelf { spec } => write!(
                 f,
                 "cannot resolve require(\"{spec}\"): `@self` is only valid as `@self/<module>` from within an init module"
             ),
+            ResolveError::GameAliasWithoutProject { spec } => write!(
+                f,
+                "cannot resolve require(\"{spec}\"): `@game` requires a Rojo project file — set `[place] rojo = \"default.project.json\"` in lest.toml"
+            ),
+            ResolveError::InvalidGamePath { spec, reason } => {
+                write!(f, "cannot resolve require(\"{spec}\"): {reason}")
+            }
             ResolveError::AliasConfig { path, message } => {
                 write!(f, "cannot read aliases from {}: {message}", path.display())
             }
@@ -214,11 +234,33 @@ pub struct Resolver {
     /// Queried path → its canonical cache key, memoizing the
     /// `fs::canonicalize` syscall behind [`cache_key_path`].
     canonical: RefCell<HashMap<PathBuf, PathBuf>>,
+    /// Optional Rojo project mapping used to resolve `@game/...` requires (and
+    /// `.luaurc`/`.config.luau` aliases whose target begins with `@game`).
+    place: Option<Result<Arc<VirtualDataModel>, ResolveError>>,
 }
 
 impl Resolver {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a resolver backed by a parsed Rojo project for `@game/...`
+    /// resolution.
+    pub fn with_place(place: Arc<VirtualDataModel>) -> Self {
+        Self {
+            place: Some(Ok(place)),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a resolver with an optional (possibly deferred-error) Rojo
+    /// project load result. A load error is only surfaced when a require
+    /// actually touches `@game/...`.
+    pub fn with_place_result(place: Option<Result<Arc<VirtualDataModel>, ResolveError>>) -> Self {
+        Self {
+            place,
+            ..Self::default()
+        }
     }
 
     /// Resolves a require argument relative to the file containing the
@@ -239,6 +281,20 @@ impl Resolver {
         let spec_lower = spec.to_ascii_lowercase();
         if spec_lower == "@self" || spec_lower.starts_with("@self/") {
             return resolve_self(requiring_file, spec);
+        }
+
+        if is_game_spec(spec) {
+            if self.place.is_some() {
+                return self.resolve_game(spec, spec);
+            }
+            return match self.resolve_alias(requiring_file, spec) {
+                Err(ResolveError::UnknownAlias { .. }) => {
+                    Err(ResolveError::GameAliasWithoutProject {
+                        spec: spec.to_string(),
+                    })
+                }
+                other => other,
+            };
         }
 
         if spec.starts_with('@') {
@@ -296,6 +352,23 @@ impl Resolver {
         let mut dir = requiring_file.parent();
         while let Some(current) = dir {
             if let Some(value) = self.alias_in(current, alias)? {
+                if is_game_spec(&value) {
+                    let trimmed = value.trim_end_matches('/');
+                    return match rest {
+                        Some(rest) => {
+                            if rest.starts_with('/')
+                                || rest.starts_with('\\')
+                                || Path::new(rest).is_absolute()
+                            {
+                                return Err(ResolveError::UnsupportedSpec {
+                                    spec: spec.to_string(),
+                                });
+                            }
+                            self.resolve_game(spec, &format!("{trimmed}/{rest}"))
+                        }
+                        None => self.resolve_game(spec, trimmed),
+                    };
+                }
                 let base = normalize(&current.join(&value));
                 let target = match rest {
                     Some(rest) => {
@@ -354,6 +427,50 @@ impl Resolver {
         }
     }
 
+    /// Resolves a `@game/...` path against the configured Rojo project.
+    fn resolve_game(&self, original_spec: &str, game_spec: &str) -> Result<Resolved, ResolveError> {
+        let dm = match &self.place {
+            None => {
+                return Err(ResolveError::GameAliasWithoutProject {
+                    spec: original_spec.to_string(),
+                });
+            }
+            Some(Err(err)) => return Err(err.clone()),
+            Some(Ok(dm)) => dm,
+        };
+        let segments = parse_game_segments(original_spec, game_spec)?;
+        let Some(node) = dm.node_at(&segments) else {
+            return Err(ResolveError::InvalidGamePath {
+                spec: original_spec.to_string(),
+                reason: format!(
+                    "no instance at `{}` in the Rojo project",
+                    segments.join(".")
+                ),
+            });
+        };
+        if node.class_name != "ModuleScript" {
+            return Err(ResolveError::InvalidGamePath {
+                spec: original_spec.to_string(),
+                reason: format!(
+                    "`{}` is a {}, not a ModuleScript",
+                    segments.join("."),
+                    node.class_name
+                ),
+            });
+        }
+        match &node.source {
+            Some(path) if path.is_file() => Ok(Resolved::File(normalize(path))),
+            Some(path) => Err(ResolveError::NotFound {
+                spec: original_spec.to_string(),
+                tried: vec![normalize(path)],
+            }),
+            None => Err(ResolveError::InvalidGamePath {
+                spec: original_spec.to_string(),
+                reason: format!("`{}` has no backing file on disk", segments.join(".")),
+            }),
+        }
+    }
+
     /// [`cache_key_path`] with the `fs::canonicalize` syscall memoized per
     /// resolver lifetime — graph builds and watch queries otherwise pay it
     /// once per edge.
@@ -367,6 +484,57 @@ impl Resolver {
             .insert(path.to_path_buf(), key.clone());
         key
     }
+}
+
+fn is_game_spec(spec: &str) -> bool {
+    spec.eq_ignore_ascii_case("@game")
+        || (spec.len() >= 6 && spec[..6].eq_ignore_ascii_case("@game/"))
+}
+
+fn parse_game_segments(original_spec: &str, game_spec: &str) -> Result<Vec<String>, ResolveError> {
+    if game_spec.len() <= 6 || !game_spec[..6].eq_ignore_ascii_case("@game/") {
+        return Err(ResolveError::InvalidGamePath {
+            spec: original_spec.to_string(),
+            reason: "`@game` must name a ModuleScript path, e.g. `@game/ReplicatedStorage/Module`"
+                .to_string(),
+        });
+    }
+    let rest = &game_spec[6..];
+    if rest.is_empty() || rest.starts_with('/') || rest.ends_with('/') || rest.contains('\\') {
+        return Err(ResolveError::InvalidGamePath {
+            spec: original_spec.to_string(),
+            reason: format!("malformed `@game` path `{game_spec}`"),
+        });
+    }
+    let mut segments = Vec::new();
+    for part in rest.split('/') {
+        if part.is_empty() {
+            return Err(ResolveError::InvalidGamePath {
+                spec: original_spec.to_string(),
+                reason: format!("malformed `@game` path `{game_spec}`"),
+            });
+        }
+        match part {
+            "." => {}
+            ".." => {
+                if segments.pop().is_none() {
+                    return Err(ResolveError::InvalidGamePath {
+                        spec: original_spec.to_string(),
+                        reason: "path climbs above the DataModel root".to_string(),
+                    });
+                }
+            }
+            seg => segments.push(seg.to_string()),
+        }
+    }
+    if segments.is_empty() {
+        return Err(ResolveError::InvalidGamePath {
+            spec: original_spec.to_string(),
+            reason: "`@game` must name a ModuleScript path, e.g. `@game/ReplicatedStorage/Module`"
+                .to_string(),
+        });
+    }
+    Ok(segments)
 }
 
 /// `@self`: valid only as `@self/<module>` from an init module, resolving the
@@ -1064,10 +1232,24 @@ impl DependencyGraph {
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
     {
+        Self::build_with_place(root, spec_files, None)
+    }
+
+    /// Builds the dependency graph with an optional Rojo project mapping so
+    /// `@game/...` requires (and aliases targeting `@game/...`) are traced.
+    pub fn build_with_place<I, P>(
+        root: &Path,
+        spec_files: I,
+        place: Option<Arc<VirtualDataModel>>,
+    ) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
         // One resolver for the whole build: `.luaurc` parses and
         // `fs::canonicalize` calls are per-edge costs otherwise, and a graph
         // rebuild is on the watch-mode hot path.
-        let resolver = Resolver::new();
+        let resolver = Resolver::with_place_result(place.map(Ok));
         let mut forward: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
         let mut reverse: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
         let mut specs: HashSet<PathBuf> = HashSet::new();

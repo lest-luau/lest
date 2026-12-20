@@ -14,8 +14,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
-use crate::resolve::{DependencyGraph, cache_key_path};
+use crate::resolve::{DependencyGraph, VirtualDataModel, cache_key_path};
 
 use crate::error::ToolError;
 
@@ -53,12 +54,28 @@ pub fn changed_paths(root: &Path, git_ref: &str) -> Result<HashSet<PathBuf>, Too
 /// Every spec (from `specs`) transitively affected by `changed`, as canonical
 /// cache-key paths — the same paths [`DependencyGraph`] produces, so a caller
 /// filtering discovered specs must match via [`cache_key_path`].
+#[cfg(test)]
 pub fn affected_specs<I, P>(root: &Path, specs: I, changed: &HashSet<PathBuf>) -> HashSet<PathBuf>
 where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
-    let graph = DependencyGraph::build(root, specs);
+    affected_specs_with_place(root, specs, changed, None)
+}
+
+/// Like [`affected_specs`], with an optional Rojo project mapping so
+/// `@game/...` requires (and aliases targeting `@game/...`) are traced.
+pub fn affected_specs_with_place<I, P>(
+    root: &Path,
+    specs: I,
+    changed: &HashSet<PathBuf>,
+    place: Option<Arc<VirtualDataModel>>,
+) -> HashSet<PathBuf>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let graph = DependencyGraph::build_with_place(root, specs, place);
     graph.affected_specs(changed)
 }
 

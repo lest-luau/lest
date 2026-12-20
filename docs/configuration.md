@@ -154,8 +154,10 @@ scripts see, with full static types in your editor. Details worth knowing:
 - If the mapped instance is missing at run time, the test fails with the
   mapped path and a pointer at the likely cause (a stale place) — pair
   `rojo` with `file` and that failure mode disappears.
-- The native/lune/lute/zune backends ignore this key; requires there resolve on
-  disk as always.
+- The `native` backend uses `rojo` to resolve `@game/...` requires (and
+  `.luaurc`/`.config.luau` aliases targeting `@game/...`) onto disk, and
+  `--watch`/`--changed` trace them through the same mapping. The
+  `lune`/`lute`/`zune` backends ignore this key and use their own resolvers.
 
 The API key is deliberately **not** configurable here. It's read from
 `ROBLOX_API_KEY` or `LEST_API_KEY` in the environment, or from a `.env`

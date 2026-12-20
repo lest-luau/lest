@@ -24,11 +24,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::report::{Event, Failure, check_protocol_version};
-use crate::resolve::{Resolved, Resolver, normalize, on_disk_spelling};
+use crate::resolve::{
+    ResolveError, Resolved, Resolver, VirtualDataModel, normalize, on_disk_spelling,
+};
 use mlua::{Error as LuaError, Function, Lua, Table, Value, VmState, chunk::Compiler};
 
 use crate::backend::{EventSink, SuitePlan, display_rel};
@@ -69,14 +71,18 @@ pub fn run(
     on_event: &mut EventSink,
     mut coverage_out: Option<&mut CoverageMap>,
 ) -> Result<(), ToolError> {
+    let place: Option<Result<Arc<VirtualDataModel>, ResolveError>> = plan
+        .rojo_project
+        .as_deref()
+        .map(|project| VirtualDataModel::from_project_file(project).map(Arc::new));
     let workers = effective_workers(plan);
     let results = if workers <= 1 {
         plan.specs
             .iter()
-            .map(|spec| run_spec_caught(plan, spec))
+            .map(|spec| run_spec_caught(plan, spec, place.as_ref()))
             .collect::<Vec<_>>()
     } else {
-        run_parallel(plan, workers)
+        run_parallel(plan, workers, place.as_ref())
     };
 
     // A run that loaded spec files but never produced one test outcome means
@@ -155,7 +161,11 @@ fn effective_workers(plan: &SuitePlan) -> usize {
 /// Work-steals spec files across a scoped thread pool. Each worker owns its
 /// VMs outright (`Lua` never crosses threads); results are collected per
 /// file and replayed in file order so output stays deterministic.
-fn run_parallel(plan: &SuitePlan, workers: usize) -> Vec<SpecResult> {
+fn run_parallel(
+    plan: &SuitePlan,
+    workers: usize,
+    place: Option<&Result<Arc<VirtualDataModel>, ResolveError>>,
+) -> Vec<SpecResult> {
     let next = AtomicUsize::new(0);
     let slots: Mutex<Vec<Option<SpecResult>>> =
         Mutex::new((0..plan.specs.len()).map(|_| None).collect());
@@ -168,7 +178,7 @@ fn run_parallel(plan: &SuitePlan, workers: usize) -> Vec<SpecResult> {
                     if index >= plan.specs.len() {
                         break;
                     }
-                    let result = run_spec_caught(plan, &plan.specs[index]);
+                    let result = run_spec_caught(plan, &plan.specs[index], place);
                     let mut slots = slots.lock().unwrap_or_else(PoisonError::into_inner);
                     slots[index] = Some(result);
                 }
@@ -199,14 +209,20 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 const VM_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
 const INTERRUPT_SAMPLE_MASK: u32 = 0x3FF; // Check monotonic clock every 1024 ticks
 
-fn run_spec_caught(plan: &SuitePlan, spec: &Path) -> SpecResult {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_spec_file(plan, spec)))
-        .unwrap_or_else(|payload| {
-            Err(ToolError::new(format!(
-                "the native worker panicked: {}",
-                panic_message(&*payload)
-            )))
-        })
+fn run_spec_caught(
+    plan: &SuitePlan,
+    spec: &Path,
+    place: Option<&Result<Arc<VirtualDataModel>, ResolveError>>,
+) -> SpecResult {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_spec_file(plan, spec, place)
+    }))
+    .unwrap_or_else(|payload| {
+        Err(ToolError::new(format!(
+            "the native worker panicked: {}",
+            panic_message(&*payload)
+        )))
+    })
 }
 
 fn deadline_after(timeout: Duration) -> Instant {
@@ -215,7 +231,11 @@ fn deadline_after(timeout: Duration) -> Instant {
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400))
 }
 
-fn run_spec_file(plan: &SuitePlan, spec: &Path) -> SpecResult {
+fn run_spec_file(
+    plan: &SuitePlan,
+    spec: &Path,
+    place: Option<&Result<Arc<VirtualDataModel>, ResolveError>>,
+) -> SpecResult {
     let lua = Lua::new();
     let _ = lua.set_memory_limit(VM_MEMORY_LIMIT_BYTES);
     if plan.coverage {
@@ -269,7 +289,7 @@ fn run_spec_file(plan: &SuitePlan, spec: &Path) -> SpecResult {
         coverage: plan.coverage,
         functions: RefCell::new(Vec::new()),
         spellings: RefCell::new(HashMap::new()),
-        resolver: Resolver::new(),
+        resolver: Resolver::with_place_result(place.cloned()),
     });
 
     let require = {
@@ -678,7 +698,7 @@ mod tests {
         } else {
             spec.clone()
         };
-        let (_events, coverage) = run_spec_file(&plan, &spec_arg).unwrap();
+        let (_events, coverage) = run_spec_file(&plan, &spec_arg, None).unwrap();
 
         let displays: Vec<String> = coverage
             .keys()
@@ -733,7 +753,7 @@ mod tests {
             gargantuan_binary: None,
             dotenv: HashMap::new(),
         };
-        let (events, _coverage) = run_spec_file(&plan, &spec).unwrap();
+        let (events, _coverage) = run_spec_file(&plan, &spec, None).unwrap();
         // The cycle surfaces as the spec's load failure — and it must be
         // caught *at the spec*: an unfolded spec key would miss the cycle
         // check there, re-execute the spec body, and only trip on the helper
@@ -746,6 +766,73 @@ mod tests {
                         && message.to_lowercase().contains("loop.spec")
             )),
             "expected a cyclic-require load failure at the spec: {events:?}"
+        );
+    }
+
+    #[test]
+    fn native_resolves_game_and_luaurc_game_aliases_via_rojo_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("core/init.luau"), FAKE_CORE);
+        write(
+            &root.join("src/shared/Value.luau"),
+            "return { answer = 42 }\n",
+        );
+        write(
+            &root.join(".luaurc"),
+            r#"{ "aliases": { "shared": "@game/ReplicatedStorage/Shared" } }"#,
+        );
+        write(
+            &root.join("default.project.json"),
+            r#"{
+                "name": "native-game",
+                "tree": {
+                    "ReplicatedStorage": {
+                        "Shared": { "$path": "src/shared" }
+                    }
+                }
+            }"#,
+        );
+        write(
+            &root.join("Specs/Game.spec.luau"),
+            "local a = require('@game/ReplicatedStorage/Shared/Value')\n\
+             local b = require('@shared/Value')\n\
+             assert(a == b and a.answer == 42)\n\
+             return nil\n",
+        );
+
+        let spec = root.join("Specs/Game.spec.luau");
+        let plan_with_rojo = SuitePlan {
+            name: "unit".to_string(),
+            specs: vec![spec.clone()],
+            root: root.to_path_buf(),
+            core_entry: normalize(&root.join("core/init.luau")),
+            timeout: Duration::from_secs(5),
+            workers: 1,
+            name_filter: None,
+            coverage: false,
+            rojo_project: Some(root.join("default.project.json")),
+            studio_executable: None,
+            gargantuan_binary: None,
+            dotenv: HashMap::new(),
+        };
+        let place = Some(
+            VirtualDataModel::from_project_file(&root.join("default.project.json")).map(Arc::new),
+        );
+        let (events, _) = run_spec_file(&plan_with_rojo, &spec, place.as_ref()).unwrap();
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::TestFail { .. })),
+            "expected @game requires to load cleanly: {events:?}"
+        );
+
+        let (events_no_rojo, _) = run_spec_file(&plan_with_rojo, &spec, None).unwrap();
+        assert!(
+            events_no_rojo.iter().any(|e| matches!(
+                e,
+                Event::TestFail { failure: Failure::Error { message, .. }, .. }
+                    if message.contains("[place] rojo")
+            )),
+            "expected clear error without rojo project: {events_no_rojo:?}"
         );
     }
 }

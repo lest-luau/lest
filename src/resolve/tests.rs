@@ -1008,6 +1008,129 @@ fn scan_requires_is_not_confused_by_a_preceding_multibyte_char() {
     assert_eq!(found, vec!["./a"]);
 }
 
+#[test]
+fn game_alias_resolves_direct_and_luaurc_targets_and_validates_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "src/shared/init.luau", "return { root = true }\n");
+    write(root, "src/shared/Math.luau", "return { add = true }\n");
+    write(root, "src/server/Boot.server.luau", "print('boot')\n");
+    write(
+        root,
+        "src/spec.luau",
+        "return require('@game/ReplicatedStorage/Shared/Math')\n",
+    );
+    write(
+        root,
+        ".luaurc",
+        r#"{ "aliases": { "shared": "@game/ReplicatedStorage/Shared", "shared_slash": "@game/ReplicatedStorage/Shared/" } }"#,
+    );
+    write(
+        root,
+        "default.project.json",
+        r#"{
+            "name": "game-test",
+            "tree": {
+                "ReplicatedStorage": {
+                    "Shared": { "$path": "src/shared" },
+                    "FolderOnly": {}
+                },
+                "ServerScriptService": {
+                    "Boot": { "$path": "src/server/Boot.server.luau" }
+                }
+            }
+        }"#,
+    );
+    let dm = std::sync::Arc::new(
+        super::VirtualDataModel::from_project_file(&root.join("default.project.json")).unwrap(),
+    );
+    let resolver = super::Resolver::with_place(std::sync::Arc::clone(&dm));
+    let from = root.join("src/spec.luau");
+
+    // Direct @game, case-insensitive prefix, init.luau module, dot normalization.
+    let math = normalize(&root.join("src/shared/Math.luau"));
+    assert_eq!(
+        expect_file(resolver.resolve(&from, "@game/ReplicatedStorage/Shared/Math")),
+        math
+    );
+    assert_eq!(
+        expect_file(resolver.resolve(&from, "@GAME/ReplicatedStorage/./Shared/Math")),
+        math
+    );
+    assert_eq!(
+        expect_file(resolver.resolve(&from, "@game/ReplicatedStorage/Shared/Math/../Math")),
+        math
+    );
+    assert_eq!(
+        expect_file(resolver.resolve(&from, "@game/ReplicatedStorage/Shared")),
+        normalize(&root.join("src/shared/init.luau"))
+    );
+
+    // .luaurc aliases targeting @game/...
+    assert_eq!(expect_file(resolver.resolve(&from, "@shared/Math")), math);
+    assert_eq!(
+        expect_file(resolver.resolve(&from, "@shared_slash/Math")),
+        math
+    );
+    assert_eq!(
+        expect_file(resolver.resolve(&from, "@shared")),
+        normalize(&root.join("src/shared/init.luau"))
+    );
+
+    // Error cases.
+    for bad in [
+        "@game",
+        "@game/",
+        "@game/ReplicatedStorage/../../Foo",
+        "@game/ReplicatedStorage//Math",
+        "@game/ReplicatedStorage\\Math",
+        "@game/ReplicatedStorage/Missing",
+        "@game/ReplicatedStorage/FolderOnly",
+        "@game/ServerScriptService/Boot",
+    ] {
+        assert!(
+            matches!(
+                resolver.resolve(&from, bad),
+                Err(ResolveError::InvalidGamePath { .. })
+            ),
+            "expected InvalidGamePath for {bad}, got {:?}",
+            resolver.resolve(&from, bad)
+        );
+    }
+
+    // Without [place] rojo, @game errors clearly.
+    let plain = super::Resolver::new();
+    assert!(matches!(
+        plain.resolve(&from, "@game/ReplicatedStorage/Shared/Math"),
+        Err(ResolveError::GameAliasWithoutProject { .. })
+    ));
+    assert!(matches!(
+        plain.resolve(&from, "@shared/Math"),
+        Err(ResolveError::GameAliasWithoutProject { .. })
+    ));
+
+    // DependencyGraph::build_with_place traces @game edges.
+    let graph = DependencyGraph::build_with_place(root, [from.clone()], Some(dm));
+    let affected = graph.affected_specs([root.join("src/shared/Math.luau")]);
+    assert!(affected.contains(&cache_key_path(&from)));
+}
+
+#[test]
+fn explicit_luaurc_game_alias_works_without_rojo_project() {
+    let dir = tree(&["src/spec.luau", "game_mod/init.luau"]);
+    write(
+        dir.path(),
+        ".luaurc",
+        r#"{ "aliases": { "game": "game_mod" } }"#,
+    );
+    let from = dir.path().join("src/spec.luau");
+    let resolver = super::Resolver::new();
+    assert_eq!(
+        expect_file(resolver.resolve(&from, "@game")),
+        normalize(&dir.path().join("game_mod/init.luau"))
+    );
+}
+
 /// Small helper to build a HashSet literal for assertions.
 fn hashset_of<const N: usize>(items: [PathBuf; N]) -> std::collections::HashSet<PathBuf> {
     items.into_iter().collect()

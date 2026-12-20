@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::resolve::{
     ResolveError, Resolved, Resolver, VirtualDataModel, normalize, scan_requires,
@@ -120,6 +121,10 @@ fn brief_reason(error: &ResolveError) -> String {
         }
         ResolveError::UnknownAlias { .. } => "unknown alias".to_string(),
         ResolveError::InvalidSelf { .. } => "@self is only valid from an init module".to_string(),
+        ResolveError::GameAliasWithoutProject { .. } => {
+            "`@game` requires `[place] rojo` in lest.toml".to_string()
+        }
+        ResolveError::InvalidGamePath { reason, .. } => reason.clone(),
         ResolveError::AliasConfig { path, .. } => {
             // "Unusable", not "unreadable": the variant also covers the
             // RFC-forbidden state of `.luaurc` and `.config.luau` sharing a
@@ -258,7 +263,7 @@ pub fn bundle_with_cache(
     // `place_delegation`); `core` is normalized, so the prefix test compares
     // like with like.
     let core_dir = core.parent().map(Path::to_path_buf);
-    let resolver = Resolver::new();
+    let resolver = Resolver::with_place_result(input.place.cloned().map(|dm| Ok(Arc::new(dm))));
 
     // Roots whose transitive closure we inline from the project: lest/core and
     // the specs. The in-engine collector/scheduler are not here — they are
@@ -1759,5 +1764,66 @@ mod tests {
     fn escaping_survives_quotes_in_filter() {
         assert_eq!(luau_escape("it's fine"), "it\\'s fine");
         assert_eq!(luau_escape("a\nb"), "a\\nb");
+    }
+
+    #[test]
+    fn game_requires_delegate_to_place_and_report_invalid_paths() {
+        let root = repo_root();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/shared")).unwrap();
+        std::fs::write(
+            dir.path().join("src/shared/Util.luau"),
+            "return { marker = 'UTIL_BODY' }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(".luaurc"),
+            r#"{ "aliases": { "shared": "@game/ReplicatedStorage/Shared" } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("spec.spec.luau"),
+            "--!strict\n\
+             local a = require('@game/ReplicatedStorage/Shared/Util')\n\
+             local b = require('@shared/Util')\n\
+             local c = require('@game/ReplicatedStorage/Nope')\n\
+             return nil\n",
+        )
+        .unwrap();
+        let place = VirtualDataModel::from_json(
+            dir.path(),
+            r#"{"name":"t","tree":{"$className":"DataModel",
+                "ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+        )
+        .unwrap();
+        let specs = vec![SpecEntry {
+            name: "spec.spec".to_string(),
+            path: dir.path().join("spec.spec.luau"),
+        }];
+        let input = BundleInput {
+            core_entry: &core_entry(&root),
+            specs: &specs,
+            name_filter: None,
+            head: Head::Cloud,
+            deadline_ms: 1000,
+            place: Some(&place),
+        };
+        let built = bundle(&input).unwrap();
+        assert!(built.script.contains(
+            "['@game/ReplicatedStorage/Shared/Util'] = {'ReplicatedStorage', 'Shared', 'Util'}"
+        ));
+        assert!(
+            built
+                .script
+                .contains("['@shared/Util'] = {'ReplicatedStorage', 'Shared', 'Util'}")
+        );
+        assert!(!built.script.contains("UTIL_BODY"));
+        assert_eq!(built.unresolved.len(), 1);
+        assert_eq!(built.unresolved[0].spec, "@game/ReplicatedStorage/Nope");
+        assert!(
+            built.unresolved[0]
+                .reason
+                .contains("no instance at `ReplicatedStorage.Nope`")
+        );
     }
 }

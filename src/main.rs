@@ -628,14 +628,29 @@ fn resolve_changed(
     git_ref: &str,
 ) -> Result<ChangedSelection, ToolError> {
     let changed = changed::changed_paths(root, git_ref)?;
-    let mut all_specs: Vec<PathBuf> = Vec::new();
     let mut by_suite: HashMap<String, Vec<PathBuf>> = HashMap::with_capacity(suites.len());
+    let mut places: HashMap<PathBuf, Option<std::sync::Arc<crate::resolve::VirtualDataModel>>> =
+        HashMap::new();
+    let mut affected: HashSet<PathBuf> = HashSet::new();
     for suite in suites {
         let specs = discover::discover(root, &suite.include)?;
-        all_specs.extend(specs.iter().cloned());
+        let place = suite.place.rojo.as_ref().and_then(|rel| {
+            let project_path = root.join(rel);
+            places
+                .entry(project_path.clone())
+                .or_insert_with(|| {
+                    crate::resolve::VirtualDataModel::from_project_file(&project_path)
+                        .ok()
+                        .map(std::sync::Arc::new)
+                })
+                .clone()
+        });
+        affected.extend(changed::affected_specs_with_place(
+            root, &specs, &changed, place,
+        ));
         by_suite.insert(suite.name.clone(), specs);
     }
-    Ok((changed::affected_specs(root, all_specs, &changed), by_suite))
+    Ok((affected, by_suite))
 }
 
 /// Prints the coverage report and returns an exit code contribution: `1` when

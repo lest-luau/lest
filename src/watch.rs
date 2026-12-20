@@ -85,10 +85,11 @@ pub fn run(
     // inode is gone, and only the lexical key exists at that instant.
     let config_key = crate::resolve::cache_key_path(&config_file);
     let config_key_lexical = crate::resolve::normalize(&config_file);
-    let watch_names = WatchNames {
+    let mut watch_names = WatchNames {
         config_file: config_file
             .file_name()
             .map(|n| n.to_string_lossy().into_owned()),
+        rojo_keys: collect_rojo_keys(root, &selected),
     };
 
     let outcome = run_suites(
@@ -188,6 +189,7 @@ pub fn run(
                 Ok((fresh, fresh_selected)) => {
                     config = fresh;
                     selected = watchable(fresh_selected);
+                    watch_names.rojo_keys = collect_rojo_keys(root, &selected);
                 }
                 Err(err) => {
                     eprint!(
@@ -232,6 +234,9 @@ pub fn run(
                 Some(".luaurc" | ".config.luau")
             )
         });
+        let rojo_changed = changed_set
+            .iter()
+            .any(|path| watch_names.rojo_keys.contains(path));
 
         let (pre_discovered, affected) = if config_changed {
             (None, None) // full re-run under the fresh config
@@ -239,6 +244,13 @@ pub fn run(
             print_note(
                 "an alias config changed — re-running everything, since any require may now \
                  resolve differently",
+                err_color,
+            );
+            (None, None)
+        } else if rojo_changed {
+            print_note(
+                "a Rojo project file changed — re-running everything, since `@game` requires may \
+                 now resolve differently",
                 err_color,
             );
             (None, None)
@@ -341,6 +353,25 @@ fn note_if_no_match(name_filter: Option<&str>, outcome: &crate::RunOutcome, colo
 struct WatchNames {
     /// The resolved config file's name (may be a custom `--config` path).
     config_file: Option<String>,
+    /// Canonical and lexical keys for every suite's configured `[place] rojo`
+    /// file, so editing a project file triggers a full re-run.
+    rojo_keys: HashSet<PathBuf>,
+}
+
+fn collect_rojo_keys(root: &Path, suites: &[Suite]) -> HashSet<PathBuf> {
+    let mut keys = HashSet::new();
+    for suite in suites {
+        if let Some(rel) = &suite.place.rojo {
+            let path = root.join(rel);
+            let canonical = crate::resolve::cache_key_path(&path);
+            let lexical = crate::resolve::normalize(&path);
+            if lexical != canonical {
+                keys.insert(lexical);
+            }
+            keys.insert(canonical);
+        }
+    }
+    keys
 }
 
 /// The config file to watch. `config.file` is the one the load actually used,
@@ -454,6 +485,13 @@ fn is_interesting(path: &Path, root: &Path, names: &WatchNames) -> bool {
             return false;
         }
     }
+    if names
+        .rojo_keys
+        .contains(&crate::resolve::cache_key_path(path))
+        || names.rojo_keys.contains(&crate::resolve::normalize(path))
+    {
+        return true;
+    }
     match path.extension().and_then(|e| e.to_str()) {
         Some("luau") | Some("lua") => true,
         _ => {
@@ -487,13 +525,30 @@ fn affected_specs(
     changed_set: &HashSet<PathBuf>,
 ) -> Result<PassSelection, ToolError> {
     let mut discovered: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    let mut all_specs: Vec<PathBuf> = Vec::new();
+    let mut places: HashMap<PathBuf, Option<std::sync::Arc<crate::resolve::VirtualDataModel>>> =
+        HashMap::new();
+    let mut affected: HashSet<PathBuf> = HashSet::new();
     for suite in suites {
         let specs = discover::discover(root, &suite.include)?;
-        all_specs.extend(specs.iter().cloned());
+        let place = suite.place.rojo.as_ref().and_then(|rel| {
+            let project_path = root.join(rel);
+            places
+                .entry(project_path.clone())
+                .or_insert_with(|| {
+                    crate::resolve::VirtualDataModel::from_project_file(&project_path)
+                        .ok()
+                        .map(std::sync::Arc::new)
+                })
+                .clone()
+        });
+        affected.extend(changed::affected_specs_with_place(
+            root,
+            &specs,
+            changed_set,
+            place,
+        ));
         discovered.insert(suite.name.clone(), specs);
     }
-    let affected = changed::affected_specs(root, all_specs, changed_set);
     let resolver = crate::resolve::Resolver::new();
     for specs in discovered.values_mut() {
         specs.retain(|spec| affected.contains(&resolver.cache_key_path(spec)));
