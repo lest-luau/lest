@@ -12,6 +12,7 @@ on:
     paths-ignore:
       - 'docs/**'
       - 'website/**'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
