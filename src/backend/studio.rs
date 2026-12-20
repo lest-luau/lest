@@ -588,7 +588,6 @@ mod tests {
             coverage: false,
             rojo_project: None,
             studio_executable: None,
-            gargantuan_binary: None,
             dotenv: std::collections::HashMap::new(),
         }
     }

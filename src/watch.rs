@@ -73,7 +73,7 @@ pub fn run(
     let mut selected = watchable(select_suites(&config, suite_names, backend_override)?);
     if selected.is_empty() {
         return Err(ToolError::new(
-            "nothing to watch — every selected suite uses a backend watch cannot re-run (cloud, studio, or gargantuan)".to_string(),
+            "nothing to watch — every selected suite uses a backend watch cannot re-run (cloud or studio)".to_string(),
         ));
     }
 
@@ -216,8 +216,7 @@ pub fn run(
                 "{}",
                 render_warning(
                     "nothing to watch — every selected suite now uses a backend watch cannot \
-                     re-run (cloud, studio, or gargantuan); edit lest.toml to select a \
-                     watchable suite",
+                     re-run (cloud or studio); edit lest.toml to select a watchable suite",
                     err_color,
                 )
             );
@@ -389,15 +388,9 @@ fn resolved_config_path(config: &Config, root: &Path) -> PathBuf {
 fn watchable(suites: Vec<Suite>) -> Vec<Suite> {
     suites
         .into_iter()
-        // Cloud is excluded by physics (network round-trips per save);
-        // studio too — a full Studio boot per save is no loop at all — and
-        // gargantuan, whose engine boot and kill-based lifecycle are not a
-        // save-to-green loop either.
-        .filter(|suite| {
-            suite.backend != BackendKind::Cloud
-                && suite.backend != BackendKind::Studio
-                && suite.backend != BackendKind::Gargantuan
-        })
+        // Cloud is excluded by physics (network round-trips per save), and
+        // studio too — a full Studio boot per save is no loop at all.
+        .filter(|suite| suite.backend != BackendKind::Cloud && suite.backend != BackendKind::Studio)
         .collect()
 }
 

@@ -132,8 +132,8 @@ pub(crate) fn passthrough(leading: &str) {
 /// legitimate event payload (a snapshot's text, a failure message) may
 /// contain the marker characters, and dropping that line would lose a real
 /// verdict. The first-marker-wins rule from `classify`, applied to the done
-/// marker. Shared by the studio and gargantuan backends, whose runs end on
-/// this marker rather than on a process exit.
+/// marker. Used by the studio backend, whose run ends on this marker rather
+/// than on a process exit.
 pub(crate) fn is_done_framed(line: &str) -> bool {
     match line.find(DONE_SENTINEL) {
         None => false,

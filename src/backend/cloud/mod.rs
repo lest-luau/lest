@@ -498,7 +498,6 @@ mod tests {
             coverage: false,
             rojo_project: None,
             studio_executable: None,
-            gargantuan_binary: None,
             dotenv: HashMap::new(),
         }
     }
@@ -735,7 +734,6 @@ mod tests {
             coverage: false,
             rojo_project: None,
             studio_executable: None,
-            gargantuan_binary: None,
             dotenv: HashMap::new(),
         };
         let mut sink = |_: Option<&Path>, _: &Event| {};
@@ -800,7 +798,6 @@ mod tests {
             coverage: false,
             rojo_project: Some(root.join("default.project.json")),
             studio_executable: None,
-            gargantuan_binary: None,
             dotenv: HashMap::new(),
         };
         let transport = RoutedCloud::new();
