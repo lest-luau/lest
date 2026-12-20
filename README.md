@@ -68,9 +68,10 @@ always the same version and can never disagree about the protocol between them.
 - **Zero configuration.** No `lest.toml`? Every `**/*.spec.luau` runs on the
 embedded VM. A real config for a real project is two lines.
 
-- **Four environments, one report.** Pure logic runs on an embedded Luau VM;
-`@lune/*`, `@lute/*`, and `@zune/*` scripts run in the actual runtimes; engine code runs in
-a real Roblox place through Open Cloud. Results merge into a single report.
+- **Every environment, one report.** Pure logic runs on an embedded Luau VM;
+`@lune/*`, `@lute/*`, and `@zune/*` scripts run in the actual runtimes; engine
+code runs in a real Roblox place through Open Cloud or a launched Studio.
+Results merge into a single report.
 
 - **No engine emulation. Ever.** Nothing here mocks Instances or fakes a
 runtime. Partial mocks produce confident wrong tests — if a test needs an

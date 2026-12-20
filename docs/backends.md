@@ -33,9 +33,10 @@ include = ["src/**/*.spec.luau"]
 ```
 
 It's the only backend with **line coverage** (the VM exposes the hooks) and the
-only one fast enough to sit under watch mode comfortably. Per-test timeouts come
-from the VM's interrupt callback, so a runaway loop is caught rather than
-hanging the run.
+only one fast enough to sit under watch mode comfortably. Each VM enforces a
+512 MiB memory cap, and per-test timeouts come from the VM's interrupt callback
+(uncatchable by `pcall`), so a runaway loop is caught rather than hanging the
+run.
 
 It has no `@lune/*`, no `@lute/*`, no `@zune/*`, and no engine APIs. A spec that requires one
 fails with a message naming the backend that has it, rather than a confusing
@@ -77,7 +78,9 @@ The costs are real and worth knowing:
 
 - **No coverage.** The VM hooks aren't available across a process boundary.
 - **Process-level isolation.** The whole suite runs in one process, so the
-  timeout is a whole-suite budget enforced by killing it.
+  timeout is a whole-suite budget enforced by terminating the full process tree
+  (Job Object on Windows, process group on Unix) so child processes cannot hang
+  the runner.
 - **The runtime must be installed.** Lest checks `PATH` and, if it's missing,
   prints the exact install command rather than a spawn error. Pin the version
   with [LPM](https://luaupm.com):

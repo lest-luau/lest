@@ -115,9 +115,11 @@ locally and via cloud in CI.
 
 ## Finding Studio
 
-Lest looks for Studio in the platform's standard install location
-(`%LOCALAPPDATA%\Roblox\Versions\...` on Windows, `/Applications` on
-macOS). For non-standard installs:
+Lest looks for Studio in the platform's standard install locations
+(`%LOCALAPPDATA%\Roblox\Versions`, `%ProgramFiles(x86)%\Roblox\Versions`, and
+`%ProgramFiles%\Roblox\Versions` on Windows, picking the newest
+`RobloxStudioBeta.exe` by modification time; `/Applications` and
+`~/Applications` on macOS). For non-standard installs:
 
 ```toml
 [studio]
@@ -132,5 +134,5 @@ executable = "D:/Custom/RobloxStudioBeta.exe"
 - **"exited without completing"** — the bundle failed to load; the error
   points at the kept output file, and Studio's own output is usually the
   fastest diagnosis.
-- Lest keeps `.lest/studio-run.luau` and `.lest/studio-output.log` after a
+- Lest keeps `.lest/studio-<pid>-<seq>.luau` and `.lest/studio-<pid>-<seq>.log` after a
   failure for inspection, and removes them after a success.

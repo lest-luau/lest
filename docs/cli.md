@@ -58,7 +58,8 @@ $ lest --changed origin/main
 $ lest --changed HEAD~1
 ```
 
-Needs a git repository and a valid ref; otherwise it's a tool error. When
+Needs a git repository and a valid ref (refs starting with `-` are rejected);
+otherwise it's a tool error. When
 nothing is affected, that's an answer, not a mistake: the run exits 0 with a
 note (and any coverage minimum is explicitly skipped).
 
@@ -168,7 +169,8 @@ so `> lcov.info` captures a clean tracefile.
 
 #### `--min <PCT>`
 
-Fail with exit code 1 when overall coverage is below `PCT`. Implies
+Fail with exit code 1 when overall coverage is below `PCT` (must be a finite
+percentage between `0` and `100`). Implies
 `--coverage`, and overrides `[coverage] min` in config. If nothing reached the
 coverage table — no native suite in the selection, or `[coverage]` globs that
 matched nothing — the gate is a tool error (exit 2), except when `--changed`

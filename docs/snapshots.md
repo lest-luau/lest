@@ -126,6 +126,10 @@ file is deterministic regardless of what order the tests ran in.
 Only the key is escaped, and only for the two characters that would break its
 header line (`\` and a newline).
 
+`.snap` files preserve literal `\r` bytes, so cross-platform repositories
+should add `*.snap text eol=lf` to `.gitattributes` to prevent Windows CRLF
+checkout mismatches.
+
 ## Across backends
 
 Snapshots behave identically on every backend — `native`, `lune`, `lute`,

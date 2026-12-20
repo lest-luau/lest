@@ -123,9 +123,9 @@ and place; they are **not** secret.
 
 | Key | Type | Notes |
 | --- | --- | --- |
-| `universe_id` | integer or string | The experience |
-| `place_id` | integer or string | The place |
-| `file` | string | A built `.rbxl`/`.rbxlx`, root-relative |
+| `universe_id` | integer or string | The experience (strictly positive integer or digit string) |
+| `place_id` | integer or string | The place (strictly positive integer or digit string) |
+| `file` | string | A built `.rbxl`/`.rbxlx`, root-relative (must resolve inside the project root) |
 | `rojo` | string | Rojo project file mapping the filesystem into the place |
 
 When `file` is set, every **cloud** run makes sure the place holds exactly
@@ -177,7 +177,7 @@ suite's own `backend`, then this key.
 
 Per-test budget in milliseconds.
 
-- **Type:** integer
+- **Type:** integer (`>= 1`; `0` is a config error)
 - **Default:** `5000`
 
 How it's enforced depends on the backend: `native` uses the VM's interrupt
@@ -189,7 +189,7 @@ inside the engine.
 
 Native-backend worker threads.
 
-- **Type:** integer
+- **Type:** integer (`0..=256`)
 - **Default:** `0` — one per CPU
 
 ### `core`
@@ -252,7 +252,7 @@ subtree. See [Coverage](coverage.md#glob-syntax).
 
 Fail the run (exit code 1) when overall coverage falls below this percentage.
 
-- **Type:** number
+- **Type:** finite number (`0..=100`)
 - **Default:** unset — no gate
 
 Setting it turns coverage measurement on for every run, just as `--min` implies
@@ -289,7 +289,8 @@ keep the old meaning, replace any pattern component that is a bare `*` with
 | `vendor/*` | `vendor/**` |
 | `src/*/generated.luau` | `src/**/generated.luau` |
 
-Lest warns on startup for each pattern that needs this, naming the rewrite. The
+Lest warned on startup for these patterns in 0.5–0.6; that migration warning
+was removed in 0.7. The
 shipped defaults (`**/*.spec.luau`, `Packages/**`) are unaffected, as is any
 pattern whose `*` sits inside a filename, like `src/*.gen.luau`.
 

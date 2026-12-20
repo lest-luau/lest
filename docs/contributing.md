@@ -48,8 +48,8 @@ manifest. Please keep it that way.
 
 ## Lest tests itself
 
-The repository dogfoods its own binary. `lest.toml` defines five suites across
-all four backends, and the framework under test is this working copy — not the
+The repository dogfoods its own binary. `lest.toml` defines seven suites across
+five backends, and the framework under test is this working copy — not the
 copy embedded in the binary — via `[settings] core`.
 
 ```console
@@ -108,7 +108,7 @@ Jest's `.not.toBe` isn't available.
 must normalize **both** sides before computing a relative path. Mixing a
 normalized path with an unnormalized one diverges right after the Windows drive
 letter, producing a require that climbs to the filesystem root and walks back
-down. That path reads the right file — but Lune and Lute key their module caches
+down. That path reads the right file — but Lune, Lute, and Zune key their module caches
 on it, so a spec reaching the framework by any other spelling loads a *second
 copy*, registers its tests into a registry nobody runs, and the suite reports
 zero tests while failing nothing. A long `../../../..` run in a generated
