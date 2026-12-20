@@ -126,10 +126,14 @@ file is deterministic regardless of what order the tests ran in.
 Only the key is escaped, and only for the two characters that would break its
 header line (`\` and a newline).
 
+`.snap` files preserve literal `\r` bytes, so cross-platform repositories
+should add `*.snap text eol=lf` to `.gitattributes` to prevent Windows CRLF
+checkout mismatches.
+
 ## Across backends
 
-Snapshots behave identically on every backend — `native`, `lune`, `lute`, and
-`cloud`. The framework only ever *reports* the serialized value as a protocol
+Snapshots behave identically on every backend — `native`, `lune`, `lute`,
+`zune`, and `cloud`. The framework only ever *reports* the serialized value as a protocol
 event; the comparison, the diff, the first write, and the `-u` update all happen
 in the CLI. There is exactly one implementation, so a suite can move between
 backends without its snapshots changing.

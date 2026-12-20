@@ -24,7 +24,7 @@ Coverage:
 ## Native suites only — by design
 
 The VM hooks that produce hit counts don't exist across a process boundary, so
-`lune`, `lute`, and `cloud` suites can't be instrumented.
+`lune`, `lute`, `zune`, and `cloud` suites can't be instrumented.
 
 Files those suites covered show a dimmed `—` in the table rather than being
 counted as zero (`src/fetch.luau` above), and they're left out of the lcov

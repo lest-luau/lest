@@ -31,8 +31,9 @@ expect({}).toNotBe({})                        -- different tables
 
 ### `toEqual(expected)` · `toNotEqual(expected)`
 
-Deep structural equality. Tables compare by contents, recursively — this is
-what you want for most table assertions.
+Deep structural equality. Tables compare by contents, recursively (cycle-safe,
+up to a maximum nesting depth of 64) — this is what you want for most table
+assertions.
 
 ```luau
 expect(parse('a=1')).toEqual({ a = 1 })
@@ -111,7 +112,8 @@ expect({ 1, 2, 3 }).toHaveLength(3)
 
 A **Luau string pattern** match — not a plain substring, and not a regex. Use
 `toContain` when you want a literal. Both the value and the pattern must be
-strings; anything else is a matcher misuse and fails saying so.
+strings; anything else is a matcher misuse and fails saying so. Invalid Luau
+patterns fail cleanly as a matcher assertion.
 
 ```luau
 expect(id).toMatch('^user_%d+$')
@@ -134,7 +136,8 @@ expect(score).toBeGreaterThanOrEqual(0)
 
 Floating-point comparison: passes when `|value - expected| < 10^-precision / 2`.
 `precision` defaults to `2`, matching Jest. `NaN` is never close to anything,
-including itself, and a non-number `expected` is a matcher misuse that fails
+including itself, `precision` must be a finite number (non-finite values fail
+as matcher misuse), and a non-number `expected` is a matcher misuse that fails
 with a clear message rather than a raw arithmetic error.
 
 ```luau

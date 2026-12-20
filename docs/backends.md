@@ -8,11 +8,11 @@ CI output — neither knows nor cares where a test ran.
 | Backend | Runs in | Coverage | Watch mode |
 | --- | --- | :---: | :---: |
 | [`native`](#native) | An embedded Luau VM inside the CLI | ✅ | ✅ |
-| [`lune`](#lune--lute) | A spawned `lune run` process | — | ✅ |
-| [`lute`](#lune--lute) | A spawned `lute run` process | — | ✅ |
+| [`lune`](#lune--lute--zune) | A spawned `lune run` process | — | ✅ |
+| [`lute`](#lune--lute--zune) | A spawned `lute run` process | — | ✅ |
+| [`zune`](#lune--lute--zune) | A spawned `zune run` process | — | ✅ |
 | [`cloud`](#cloud) | A real Roblox place via Open Cloud | — | — |
 | [`studio`](#studio) | A launched Roblox Studio | — | — |
-| [`gargantuan`](#gargantuan-experimental) | A spawned headless Gargantuan engine | — | — |
 
 **No backend fakes an environment.** Nothing mocks Instances, and nothing
 reimplements a runtime's standard library. If a test needs an environment, Lest
@@ -32,18 +32,21 @@ include = ["src/**/*.spec.luau"]
 ```
 
 It's the only backend with **line coverage** (the VM exposes the hooks) and the
-only one fast enough to sit under watch mode comfortably. Per-test timeouts come
-from the VM's interrupt callback, so a runaway loop is caught rather than
-hanging the run.
+only one fast enough to sit under watch mode comfortably. Each VM enforces a
+512 MiB memory cap, and per-test timeouts come from the VM's interrupt callback
+(uncatchable by `pcall`), so a runaway loop is caught rather than hanging the
+run.
 
-It has no `@lune/*`, no `@lute/*`, and no engine APIs. A spec that requires one
+It has no `@lune/*`, no `@lute/*`, no `@zune/*`, and no engine APIs. A spec that requires one
 fails with a message naming the backend that has it, rather than a confusing
-resolution error.
+resolution error. When `[place] rojo` is configured, `native` resolves
+`@game/...` requires (and `.luaurc`/`.config.luau` aliases targeting
+`@game/...`) through the Rojo project tree onto disk.
 
-## lune / lute
+## lune / lute / zune
 
-One abstraction, two runtimes. Because the framework is pure Luau, it runs
-unmodified in both.
+One abstraction, three runtimes. Because the framework is pure Luau, it runs
+unmodified in all three.
 
 ```toml
 [suites.scripts]
@@ -53,13 +56,18 @@ backend = "lune"
 [suites.transforms]
 include = ["tests/lute/**/*.spec.luau"]
 backend = "lute"
+
+[suites.zune_scripts]
+include = ["tests/zune/**/*.spec.luau"]
+backend = "zune"
 ```
 
-The CLI generates a harness script into `.lest/`, spawns `lune run` or
-`lute run` on it, and decodes the protocol events the harness prints back into
+The CLI generates a harness script into `.lest/`, spawns `lune run`,
+`lute run`, or `zune run` on it, and decodes the protocol events the harness
+prints back into
 the same results bus every other backend feeds. Your tests get the *real*
 runtime APIs because they genuinely run in that runtime — there is no shim to
-drift out of date as Lune and Lute evolve.
+drift out of date as Lune, Lute, and Zune evolve.
 
 Events travel on stdout as sentinel-prefixed JSON lines, so test code that
 prints can't corrupt the stream; unprefixed output passes through as ordinary
@@ -71,7 +79,9 @@ The costs are real and worth knowing:
 
 - **No coverage.** The VM hooks aren't available across a process boundary.
 - **Process-level isolation.** The whole suite runs in one process, so the
-  timeout is a whole-suite budget enforced by killing it.
+  timeout is a whole-suite budget enforced by terminating the full process tree
+  (Job Object on Windows, process group on Unix) so child processes cannot hang
+  the runner.
 - **The runtime must be installed.** Lest checks `PATH` and, if it's missing,
   prints the exact install command rather than a spawn error. Pin the version
   with [LPM](https://luaupm.com):
@@ -83,7 +93,8 @@ The costs are real and worth knowing:
   ```
 
   (or with [rokit](https://github.com/rojo-rbx/rokit): `rokit add
-  lune-org/lune`, `rokit add luau-lang/lute`).
+  lune-org/lune`, `rokit add luau-lang/lute`, `rokit add
+  scythe-technology/zune` — see [zune.sh](https://zune.sh)).
 
 Lute's AST and filesystem APIs make a `lute` suite the natural home for testing
 code transforms and tooling scripts.
@@ -251,45 +262,6 @@ matters the moment a spec asks `IsServer()` or touches DataStores
 ([Execution context](studio.md#execution-context)). The studio backend
 refuses to run under `$CI`, and watch mode does not include it. Details and
 troubleshooting: **[Studio](studio.md)**.
-
-## gargantuan (experimental)
-
-[Gargantuan](https://github.com/teamfireworks/gargantuan) is an independent,
-Roblox-shaped game engine scripted with Luau — a `game` DataModel,
-Instances, Signals, a `task` library. The gargantuan backend runs specs
-inside the real engine, headless: Lest bundles the suite (the same bundler
-as cloud and studio), spawns `gargantuan --script <bundle> --headless`, and
-decodes sentinel-framed events from its stdout with the lune/lute decoder (in bursts rather than live — the engine never flushes `print`).
-No emulation, per the usual rule — specs get the engine's actual Instances
-because they genuinely run in it.
-
-```toml
-[suites.engine-gg]
-include = ["tests/gargantuan/**/*.spec.luau"]
-backend = "gargantuan"
-default = false
-
-[gargantuan]
-binary = "vendor/gargantuan/build/gargantuan"
-```
-
-**Experimental, stated plainly.** The engine is pre-release: it has no
-tagged releases (build it from source and point `[gargantuan] binary` at
-the result — with no `binary` configured, Lest looks for `gargantuan` on
-`PATH`), and an API surface that is still filling in, so specs will find
-`not yet implemented` edges. Those are engine facts, not test failures.
-Excluded from watch mode and from `$CI` auto-enable; run it by naming the
-suite explicitly.
-
-Lest adapts to whatever stdio the engine build offers, probing each
-capability once per run rather than requiring a version. On a current
-build, results travel through `ProcessService:WriteToStdout` (verbatim,
-so the engine's log decoration never wraps them), `FlushStdout` puts each
-result on the wire as it happens, and `ExitAsync(0)` ends the engine
-cleanly once the suite finishes. Older builds degrade a step at a time:
-`print` carries results instead, and Lest kills the engine a few seconds
-after the suite's completion marker arrives — deliberate, not an
-error.
 
 ## Overriding a backend
 

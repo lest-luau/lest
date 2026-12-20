@@ -10,6 +10,7 @@ mod coverage;
 mod discover;
 mod embed;
 mod error;
+mod fs_util;
 mod init;
 mod report;
 mod resolve;
@@ -24,18 +25,18 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::report::{
-    paint, render_warning, sentence, CoverageData, Event, Failure, Json, Junit, Pretty,
-    SnapshotMismatch, SnapshotSummary, Totals, BOLD, BOLD_RED, PROTOCOL_VERSION,
+    BOLD, BOLD_RED, CoverageData, Event, Failure, Json, Junit, PROTOCOL_VERSION, Pretty,
+    SnapshotMismatch, SnapshotSummary, Totals, paint, render_warning, sentence,
 };
 // Re-exported at the crate root because watch mode addresses the diagnostic
 // voice as `crate::render_diagnostic` / `crate::Severity`; the definitions
 // live in `report::diagnostic`, next to the palette they use.
-pub use crate::report::{render_diagnostic, Severity};
+pub use crate::report::{Severity, render_diagnostic};
 use clap::builder::styling::{Style, Styles};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use backend::native::CoverageMap;
 use backend::SuitePlan;
+use backend::native::CoverageMap;
 use config::{BackendKind, Config, Suite};
 use error::ToolError;
 use snapshot::SnapshotStore;
@@ -190,7 +191,11 @@ pub enum AnyReporter {
 impl AnyReporter {
     /// Reporter on stdout, the normal home of the test report.
     pub fn new(kind: ReporterKind, color: bool) -> Self {
-        Self::with_output(kind, color, Box::new(std::io::stdout()))
+        Self::with_output(
+            kind,
+            color,
+            Box::new(std::io::BufWriter::new(std::io::stdout())),
+        )
     }
 
     /// Reporter on an explicit stream, for when stdout belongs to something
@@ -325,7 +330,7 @@ fn main() {
     // is already printed. The other two off-switches match `execute_run`.
     // `take_while` stops at the `--` escape so an argument *value* spelled
     // `--no-color` after it cannot switch styling off.
-    let no_color = std::env::args()
+    let no_color = std::env::args_os()
         .take_while(|a| a != "--")
         .any(|a| a == "--no-color")
         || std::env::var_os("NO_COLOR").is_some();
@@ -415,7 +420,11 @@ pub struct RunExtras<'a> {
 /// to the lcov document.
 fn make_reporter(kind: ReporterKind, color: bool, to_stderr: bool) -> AnyReporter {
     if to_stderr {
-        AnyReporter::with_output(kind, color, Box::new(std::io::stderr()))
+        AnyReporter::with_output(
+            kind,
+            color,
+            Box::new(std::io::BufWriter::new(std::io::stderr())),
+        )
     } else {
         AnyReporter::new(kind, color)
     }
@@ -423,7 +432,7 @@ fn make_reporter(kind: ReporterKind, color: bool, to_stderr: bool) -> AnyReporte
 
 fn execute_run(args: RunArgs) -> Result<i32, ToolError> {
     let cwd = std::env::current_dir()
-        .map_err(|e| ToolError(format!("cannot determine working directory: {e}")))?;
+        .map_err(|e| ToolError::new(format!("cannot determine working directory: {e}")))?;
     // Resolved against the *working directory* once, here. Everything
     // downstream is handed the project root instead, and `config::load` joins a
     // relative path onto whatever it is given — so passing the original
@@ -443,15 +452,9 @@ fn execute_run(args: RunArgs) -> Result<i32, ToolError> {
     // file is the normal case, but a malformed one is a mistake worth naming —
     // silently continuing would look like the key simply was not set.
     let env_file = root.join(".env");
-    match dotenvy::from_path(&env_file) {
-        Ok(()) => {}
-        Err(err) if err.not_found() => {}
-        Err(err) => {
-            return Err(ToolError(format!(
-                "cannot load {}: {err}",
-                env_file.display()
-            )))
-        }
+    let dotenv = load_dotenv(&env_file)?;
+    if let Some(min) = args.min {
+        config::validate_coverage_min(min, "`--min`")?;
     }
     let selected = select_suites(&config, &args.suites, args.backend)?;
     // stdout and stderr are redirected independently, so each stream gets its
@@ -478,31 +481,34 @@ fn execute_run(args: RunArgs) -> Result<i32, ToolError> {
     let report_color = if lcov_to_stdout { err_color } else { color };
 
     // `--changed` narrows the run to the specs affected by a git diff.
-    let only_specs = match &args.changed {
-        Some(git_ref) => Some(resolve_changed(&root, &selected, git_ref)?),
-        None => None,
-    };
-    if let (Some(git_ref), Some(only)) = (&args.changed, &only_specs) {
-        if only.is_empty() {
-            // An empty affected set is an *answer*, not a mistake: the user
-            // asked for "specs affected since <ref>" and there are none, so
-            // this exits 0. It renders through the reporter so a `--reporter
-            // json`/`junit` stream stays a valid document rather than gaining
-            // bare prose. The coverage gate is skipped on purpose — the empty
-            // run was requested via `--changed`, and gating on a run asked to
-            // contain nothing would fail every no-op change.
-            let mut reporter = make_reporter(args.reporter, report_color, lcov_to_stdout);
-            reporter.note(&format!("no specs affected by changes since {git_ref}"));
-            if args.min.or(config.coverage.min).is_some() {
-                reporter.note("coverage minimum not enforced — `--changed` selected no specs");
-            }
-            reporter.finish(
-                &Totals::default(),
-                &SnapshotSummary::default(),
-                std::time::Duration::ZERO,
-            );
-            return Ok(0);
+    let (only_specs, pre_discovered) = match &args.changed {
+        Some(git_ref) => {
+            let (only, discovered) = resolve_changed(&root, &selected, git_ref)?;
+            (Some(only), Some(discovered))
         }
+        None => (None, None),
+    };
+    if let (Some(git_ref), Some(only)) = (&args.changed, &only_specs)
+        && only.is_empty()
+    {
+        // An empty affected set is an *answer*, not a mistake: the user
+        // asked for "specs affected since <ref>" and there are none, so
+        // this exits 0. It renders through the reporter so a `--reporter
+        // json`/`junit` stream stays a valid document rather than gaining
+        // bare prose. The coverage gate is skipped on purpose — the empty
+        // run was requested via `--changed`, and gating on a run asked to
+        // contain nothing would fail every no-op change.
+        let mut reporter = make_reporter(args.reporter, report_color, lcov_to_stdout);
+        reporter.note(&format!("no specs affected by changes since {git_ref}"));
+        if args.min.or(config.coverage.min).is_some() {
+            reporter.note("coverage minimum not enforced — `--changed` selected no specs");
+        }
+        reporter.finish(
+            &Totals::default(),
+            &SnapshotSummary::default(),
+            std::time::Duration::ZERO,
+        );
+        return Ok(0);
     }
 
     let params = RunParams {
@@ -514,20 +520,20 @@ fn execute_run(args: RunArgs) -> Result<i32, ToolError> {
         coverage: coverage_on,
     };
     let extras = RunExtras {
-        pre_discovered: None,
+        pre_discovered: pre_discovered.as_ref(),
         report_to_stderr: lcov_to_stdout,
     };
-    let outcome = run_suites_with(&config, &root, &selected, &params, &extras)?;
+    let outcome = run_suites_with(&config, &root, &selected, &params, &extras, &dotenv)?;
     if outcome.specs == 0 {
-        return Err(ToolError(no_specs_message(&config)));
+        return Err(ToolError::new(no_specs_message(&config)));
     }
     // A filter that selects nothing is a mistake in the invocation, not a
     // passing run: exiting 0 here would make a typo'd `-t` in CI look exactly
     // like a green suite.
-    if let Some(filter) = params.name_filter {
-        if outcome.ran_nothing() {
-            return Err(ToolError(no_match_message(filter)));
-        }
+    if let Some(filter) = params.name_filter
+        && outcome.ran_nothing()
+    {
+        return Err(ToolError::new(no_match_message(filter)));
     }
 
     let mut code = if outcome.totals.failed > 0 || outcome.snapshots.failed > 0 {
@@ -591,19 +597,60 @@ pub fn no_specs_message(config: &Config) -> String {
     }
 }
 
+fn load_dotenv(path: &Path) -> Result<HashMap<String, String>, ToolError> {
+    let iter = match dotenvy::from_path_iter(path) {
+        Ok(iter) => iter,
+        Err(err) if err.not_found() => return Ok(HashMap::new()),
+        Err(err) => {
+            return Err(ToolError::new(format!(
+                "cannot load {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    let mut vars = HashMap::new();
+    for entry in iter {
+        let (key, value) = entry
+            .map_err(|err| ToolError::new(format!("cannot load {}: {err}", path.display())))?;
+        vars.insert(key, value);
+    }
+    Ok(vars)
+}
+
+type ChangedSelection = (HashSet<PathBuf>, HashMap<String, Vec<PathBuf>>);
+
 /// Discovers the changed specs for `--changed`, canonicalized to match graph
-/// node identity. A missing git binary or non-repo is a clean tool error.
+/// node identity, returning both the affected set and the per-suite discovery
+/// map so `run_suites_with` skips a second full filesystem walk.
 fn resolve_changed(
     root: &Path,
     suites: &[Suite],
     git_ref: &str,
-) -> Result<HashSet<PathBuf>, ToolError> {
+) -> Result<ChangedSelection, ToolError> {
     let changed = changed::changed_paths(root, git_ref)?;
-    let mut all_specs: Vec<PathBuf> = Vec::new();
+    let mut by_suite: HashMap<String, Vec<PathBuf>> = HashMap::with_capacity(suites.len());
+    let mut places: HashMap<PathBuf, Option<std::sync::Arc<crate::resolve::VirtualDataModel>>> =
+        HashMap::new();
+    let mut affected: HashSet<PathBuf> = HashSet::new();
     for suite in suites {
-        all_specs.extend(discover::discover(root, &suite.include)?);
+        let specs = discover::discover(root, &suite.include)?;
+        let place = suite.place.rojo.as_ref().and_then(|rel| {
+            let project_path = root.join(rel);
+            places
+                .entry(project_path.clone())
+                .or_insert_with(|| {
+                    crate::resolve::VirtualDataModel::from_project_file(&project_path)
+                        .ok()
+                        .map(std::sync::Arc::new)
+                })
+                .clone()
+        });
+        affected.extend(changed::affected_specs_with_place(
+            root, &specs, &changed, place,
+        ));
+        by_suite.insert(suite.name.clone(), specs);
     }
-    Ok(changed::affected_specs(root, all_specs, &changed))
+    Ok((affected, by_suite))
 }
 
 /// Prints the coverage report and returns an exit code contribution: `1` when
@@ -753,7 +800,14 @@ pub fn run_suites(
     suites: &[Suite],
     params: &RunParams,
 ) -> Result<RunOutcome, ToolError> {
-    run_suites_with(config, root, suites, params, &RunExtras::default())
+    run_suites_with(
+        config,
+        root,
+        suites,
+        params,
+        &RunExtras::default(),
+        &HashMap::new(),
+    )
 }
 
 /// [`run_suites`] with the additive [`RunExtras`] hooks; see that struct for
@@ -764,6 +818,7 @@ pub fn run_suites_with(
     suites: &[Suite],
     params: &RunParams,
     extras: &RunExtras,
+    dotenv: &HashMap<String, String>,
 ) -> Result<RunOutcome, ToolError> {
     let mut reporter = make_reporter(params.reporter, params.color, extras.report_to_stderr);
     let mut totals = Totals::default();
@@ -846,7 +901,7 @@ pub fn run_suites_with(
         // Nothing consumes the field today; it is kept because it is a wire
         // field.
         reporter.on_event(&Event::RunStart {
-            spec_count: specs.len() as u32,
+            spec_count: u32::try_from(specs.len()).unwrap_or(u32::MAX),
             protocol_version: PROTOCOL_VERSION,
         });
 
@@ -861,7 +916,7 @@ pub fn run_suites_with(
             coverage: params.coverage && suite.backend == BackendKind::Native,
             rojo_project: suite.place.rojo.as_ref().map(|project| root.join(project)),
             studio_executable: config.studio_executable.as_ref().map(|exe| root.join(exe)),
-            gargantuan_binary: config.gargantuan_binary.as_ref().map(|exe| root.join(exe)),
+            dotenv: dotenv.clone(),
         };
 
         let mut suite_totals = Totals::default();
@@ -940,9 +995,13 @@ pub fn run_suites_with(
                         name,
                         duration_ms,
                     } => {
-                        let mismatched = spec.and_then(|spec| {
-                            pending.remove(&(spec.to_path_buf(), full_test_name(path, name)))
-                        });
+                        let mismatched = if pending.is_empty() {
+                            None
+                        } else {
+                            spec.and_then(|spec| {
+                                pending.remove(&(spec.to_path_buf(), full_test_name(path, name)))
+                            })
+                        };
                         match mismatched {
                             Some(failures) => std::borrow::Cow::Owned(Event::TestFail {
                                 path: path.clone(),
@@ -1003,9 +1062,11 @@ pub fn run_suites_with(
                 BackendKind::Lute => {
                     backend::runtime::run(crate::resolve::Runtime::Lute, &plan, &mut sink)
                 }
+                BackendKind::Zune => {
+                    backend::runtime::run(crate::resolve::Runtime::Zune, &plan, &mut sink)
+                }
                 BackendKind::Cloud => backend::cloud::run(&plan, &suite.place, &mut sink),
                 BackendKind::Studio => backend::studio::run(&plan, &suite.place, &mut sink),
-                BackendKind::Gargantuan => backend::gargantuan::run(&plan, &mut sink),
             }
         };
 
@@ -1048,6 +1109,9 @@ pub fn run_suites_with(
     // failure block surface here, before the summary.
     for failure in &leftover {
         reporter.snapshot_failure(&failure.spec, &failure.key, &failure.detail);
+    }
+    if fatal.is_some() {
+        store.mark_filtered();
     }
     let snapshots = match store.finish() {
         Ok(summary) => summary,
@@ -1113,15 +1177,9 @@ pub fn select_suites(
         config
             .suites
             .iter()
-            // Studio needs a GUI session; gargantuan needs a locally built
-            // engine binary. Neither exists on a CI runner, so `$CI`
-            // auto-enable skips both — explicit naming still runs them.
-            .filter(|suite| {
-                suite.default_enabled
-                    || (ci
-                        && suite.backend != BackendKind::Studio
-                        && suite.backend != BackendKind::Gargantuan)
-            })
+            // Studio needs a GUI session, which does not exist on a CI runner,
+            // so `$CI` auto-enable skips it — explicit naming still runs it.
+            .filter(|suite| suite.default_enabled || (ci && suite.backend != BackendKind::Studio))
             .cloned()
             .collect()
     } else {
@@ -1142,7 +1200,7 @@ pub fn select_suites(
                 .ok_or_else(|| {
                     let available: Vec<&str> =
                         config.suites.iter().map(|s| s.name.as_str()).collect();
-                    ToolError(format!(
+                    ToolError::new(format!(
                         "unknown suite \"{name}\" — available suites: {}",
                         available.join(", ")
                     ))
@@ -1158,7 +1216,7 @@ pub fn select_suites(
         }
     }
     if selected.is_empty() {
-        return Err(ToolError(
+        return Err(ToolError::new(
             "no suites selected — every configured suite has `default = false`; name one, e.g. \
              `lest run <suite>`"
                 .to_string(),
@@ -1190,7 +1248,7 @@ pub fn find_core_entry(root: &Path, config: &Config) -> Result<PathBuf, ToolErro
             return Ok(crate::resolve::normalize(&candidate));
         }
     }
-    Err(ToolError(format!(
+    Err(ToolError::new(format!(
         "cannot find the lest/core framework at {} — `core` under [settings] in lest.toml points \
          there; remove that setting to use the framework built into this copy of lest",
         base.display()

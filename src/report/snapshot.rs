@@ -38,7 +38,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use super::pretty::{paint, GREEN, RED};
+use super::pretty::{GREEN, RED, paint};
 
 /// The header stamped at the top of every `.snap` file.
 const HEADER: &str = "lest snapshot v1";
@@ -182,9 +182,15 @@ pub fn parse_snapshots(text: &str) -> Result<SnapshotFile, SnapshotParseError> {
                 line: idx + 1,
                 found: raw_count.to_string(),
             })?;
+        if count == 0 {
+            return Err(SnapshotParseError::InvalidLineCount {
+                line: idx + 1,
+                found: raw_count.to_string(),
+            });
+        }
         let key = unescape_key(raw_key);
 
-        let mut collected = Vec::with_capacity(count);
+        let mut collected = Vec::with_capacity(count.min(1024));
         for _ in 0..count {
             match lines.next() {
                 Some((_, line)) => collected.push(line),
@@ -193,7 +199,7 @@ pub fn parse_snapshots(text: &str) -> Result<SnapshotFile, SnapshotParseError> {
                         key,
                         expected: count,
                         found: collected.len(),
-                    })
+                    });
                 }
             }
         }
@@ -210,7 +216,9 @@ fn strip_cr(line: &str) -> &str {
 }
 
 fn escape_key(key: &str) -> String {
-    key.replace('\\', "\\\\").replace('\n', "\\n")
+    key.replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 fn unescape_key(key: &str) -> String {
@@ -414,9 +422,10 @@ mod tests {
         assert!(out.contains("- 0\n"));
         assert!(out.contains("+ x0\n"));
         // Every line is marked; the fallback emits no shared context.
-        assert!(out
-            .lines()
-            .all(|line| line.starts_with("- ") || line.starts_with("+ ")));
+        assert!(
+            out.lines()
+                .all(|line| line.starts_with("- ") || line.starts_with("+ "))
+        );
     }
 
     #[test]

@@ -22,20 +22,24 @@
 //! suites in CI belong on cloud. The guard is loud so a misconfigured
 //! pipeline cannot hang on a Studio that will never exist.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use super::process::{ChildGuard, write_stdout_line};
 
 use crate::backend::cloud::bundle::{self, BundleInput, Head, SpecEntry};
 use crate::backend::runtime::{
-    classify, is_done_framed, passthrough, Decoded, DONE_SENTINEL, SENTINEL, SPEC_SENTINEL,
+    DONE_SENTINEL, Decoded, SENTINEL, SPEC_SENTINEL, classify, is_done_framed, passthrough,
 };
-use crate::backend::{display_rel, EventSink, SuitePlan};
+use crate::backend::{EventSink, SuitePlan, display_rel};
 use crate::config::PlaceTarget;
 use crate::error::ToolError;
-use crate::report::{check_protocol_version, Event, Failure};
+use crate::report::{Event, Failure, check_protocol_version};
 
 /// Fixed allowance for Studio to boot and load the place, on top of the
 /// per-spec budgets. Boots are machine- and place-dependent; generous
@@ -51,10 +55,9 @@ pub fn run(
     on_event: &mut EventSink,
 ) -> Result<(), ToolError> {
     if crate::is_ci() {
-        return Err(ToolError(
+        return Err(ToolError::new(
             "the studio backend launches the Studio application and cannot run in CI — engine \
-             suites in CI belong on the cloud backend"
-                .into(),
+             suites in CI belong on the cloud backend",
         ));
     }
 
@@ -75,7 +78,7 @@ pub fn run(
     let place_map = match &plan.rojo_project {
         Some(project) => Some(
             crate::resolve::VirtualDataModel::from_project_file(project)
-                .map_err(|e| ToolError(e.to_string()))?,
+                .map_err(|e| ToolError::new(e.to_string()))?,
         ),
         None => None,
     };
@@ -106,39 +109,49 @@ pub fn run(
 
     let work_dir = plan.root.join(".lest");
     std::fs::create_dir_all(&work_dir)
-        .map_err(|e| ToolError(format!("cannot create {}: {e}", work_dir.display())))?;
-    let script_path = work_dir.join("studio-run.luau");
-    // `.log` because Studio requires that extension for `--outputFile`
-    // (hand-verified: "Output file must have a .log extension").
-    let output_path = work_dir.join("studio-output.log");
+        .map_err(|e| ToolError::new(format!("cannot create {}: {e}", work_dir.display())))?;
+    static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let script_path = work_dir.join(format!("studio-{pid}-{seq}.luau"));
+    let output_path = work_dir.join(format!("studio-{pid}-{seq}.log"));
     std::fs::write(&script_path, &built.script)
-        .map_err(|e| ToolError(format!("cannot write {}: {e}", script_path.display())))?;
-    // A stale output file from an earlier run must never be decoded as this
-    // run's results.
-    if output_path.exists() {
-        std::fs::remove_file(&output_path)
-            .map_err(|e| ToolError(format!("cannot clear {}: {e}", output_path.display())))?;
+        .map_err(|e| ToolError::new(format!("cannot write {}: {e}", script_path.display())))?;
+    match std::fs::remove_file(&output_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(ToolError::new(format!(
+                "cannot clear {}: {e}",
+                output_path.display()
+            )));
+        }
     }
 
     let spec_count = u32::try_from(plan.specs.len().max(1)).unwrap_or(u32::MAX);
     let overall = BOOT_ALLOWANCE.saturating_add(budget.saturating_mul(spec_count));
 
+    struct StderrNoteGuard;
+    impl Drop for StderrNoteGuard {
+        fn drop(&mut self) {
+            crate::report::clear_stderr_note();
+        }
+    }
     crate::report::note_to_stderr(&format!(
         "launching Roblox Studio (budget {}s)…",
         overall.as_secs()
     ));
+    let note_guard = StderrNoteGuard;
 
-    let mut child = Command::new(&exe)
-        .args(launch_args(&script_path, &output_path, &place))
+    let mut cmd = Command::new(&exe);
+    cmd.args(launch_args(&script_path, &output_path, &place))
         .current_dir(&plan.root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| ToolError(format!("cannot launch {}: {e}", exe.display())))?;
+        .stderr(Stdio::null());
+    let mut child = ChildGuard::spawn(&mut cmd)
+        .map_err(|e| ToolError::new(format!("cannot launch {}: {e}", exe.display())))?;
 
-    // Studio is a GUI process: no streaming to decode, so completion is its
-    // exit (--quitAfterExecution) bounded by the budget.
     let deadline = Instant::now()
         .checked_add(overall)
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400));
@@ -147,63 +160,47 @@ pub fn run(
             Ok(Some(status)) => break (false, Some(status)),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    child.terminate();
                     break (true, None);
                 }
                 std::thread::sleep(WAIT_POLL);
             }
             Err(e) => {
-                let _ = child.kill();
-                return Err(ToolError(format!("cannot wait for Studio: {e}")));
+                child.terminate();
+                return Err(ToolError::new(format!("cannot wait for Studio: {e}")));
             }
         }
     };
 
-    // The launch note described a wait that is now over; on a terminal it
-    // clears so the tree opens where the note stood.
-    crate::report::clear_stderr_note();
+    drop(note_guard);
 
     let status_text = exit_status
         .map(|s| s.to_string())
         .unwrap_or_else(|| "killed".into());
-    // Decode whatever made it to disk — on a timeout the partial file still
-    // holds every event Studio flushed, and discarding streamed outcomes
-    // behind an error would hide everything that already ran.
-    let contents = match std::fs::read_to_string(&output_path) {
-        Ok(text) => text,
-        Err(_) if timed_out => String::new(),
+    let contents = match std::fs::read(&output_path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if timed_out && e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ToolError(format!(
+            return Err(ToolError::new(format!(
                 "Studio exited ({status_text}) without ever writing its output file — the \
                  launch likely failed before the place loaded"
             )));
         }
         Err(e) => {
-            return Err(ToolError(format!(
+            return Err(ToolError::new(format!(
                 "cannot read {}: {e}",
                 output_path.display()
             )));
         }
     };
-    // The done marker, not the process exit, is the completion authority: a
-    // Studio that finished the suite and then wedged on quit must not turn
-    // an all-green run red.
-    let lines: Vec<String> = contents.lines().map(unwrap_csv_field).collect();
+    let lines: Vec<Cow<'_, str>> = contents.lines().map(unwrap_csv_field).collect();
     let done_seen = lines.iter().any(|line| is_done_framed(line));
     let mut decoder = LineDecoder::new(plan);
     for line in &lines {
         match decoder.feed(line, on_event) {
             Ok(()) => {}
             Err(_) if !done_seen => {
-                // On a run that never completed, undecodable marker-lines
-                // are expected, not protocol violations: a kill tears the
-                // final write, and a load error makes Studio dump the
-                // script's own source — which mentions the markers — into
-                // this same channel. Echo and keep going; the no-done
-                // diagnosis below is the real report. A completed run
-                // keeps the hard error: its stream must be clean.
-                println!("{line}");
+                write_stdout_line(line);
             }
             Err(e) => return Err(e),
         }
@@ -244,14 +241,14 @@ pub fn run(
     if !timed_out && !done_seen {
         if outcomes == 0 {
             if saw_protocol {
-                return Err(ToolError(format!(
+                return Err(ToolError::new(format!(
                     "Studio ({status_text}) died mid-suite before any test finished in \
                      \"{}\" — output kept at {}",
                     plan.name,
                     output_path.display()
                 )));
             }
-            return Err(ToolError(format!(
+            return Err(ToolError::new(format!(
                 "Studio exited ({status_text}) without running suite \"{}\" — the launch or \
                  the bundle load failed; output kept at {}",
                 plan.name,
@@ -286,7 +283,7 @@ pub fn run(
     // name filter (which legitimately selects zero tests — core drops
     // non-matching tests without a skip event).
     if outcomes == 0 && !plan.specs.is_empty() && plan.name_filter.is_none() {
-        return Err(ToolError(format!(
+        return Err(ToolError::new(format!(
             "Studio ran {} spec file(s) for suite \"{}\" but produced no test outcomes — \
              output kept at {}",
             plan.specs.len(),
@@ -314,7 +311,7 @@ fn place_source(target: &PlaceTarget, root: &Path) -> Result<PlaceSource, ToolEr
     if let Some(file) = &target.file {
         let path = root.join(file);
         if !path.is_file() {
-            return Err(ToolError(format!(
+            return Err(ToolError::new(format!(
                 "the configured [place] file does not exist: {}",
                 path.display()
             )));
@@ -323,14 +320,13 @@ fn place_source(target: &PlaceTarget, root: &Path) -> Result<PlaceSource, ToolEr
     }
     if let (Some(place), Some(universe)) = (&target.place_id, &target.universe_id) {
         return Ok(PlaceSource::Published {
-            place: place.clone(),
-            universe: universe.clone(),
+            place: place.as_str().to_string(),
+            universe: universe.as_str().to_string(),
         });
     }
-    Err(ToolError(
+    Err(ToolError::new(
         "the studio backend needs a place to launch — set `[place] file` (a built .rbxl) \
-         or `place_id` + `universe_id` in lest.toml"
-            .into(),
+         or `place_id` + `universe_id` in lest.toml",
     ))
 }
 
@@ -367,56 +363,61 @@ fn studio_executable(explicit: Option<&Path>) -> Result<PathBuf, ToolError> {
         if path.is_file() {
             return Ok(path.to_path_buf());
         }
-        return Err(ToolError(format!(
+        return Err(ToolError::new(format!(
             "the configured studio executable does not exist: {}",
             path.display()
         )));
     }
     if cfg!(windows) {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                ToolError("cannot locate Roblox Studio ($LOCALAPPDATA is not set)".into())
-            })?;
-        let versions = base.join("Roblox").join("Versions");
-        newest_studio_exe(&versions).ok_or_else(|| {
-            ToolError(format!(
-                "cannot find RobloxStudioBeta.exe under {} — is Studio installed? (or set \
-                 `[studio] executable` in lest.toml)",
-                versions.display()
-            ))
-        })
-    } else if cfg!(target_os = "macos") {
-        let path = PathBuf::from("/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio");
-        if path.is_file() {
-            Ok(path)
-        } else {
-            Err(ToolError(
-                "cannot find Roblox Studio in /Applications — is it installed? (or set \
-                 `[studio] executable` in lest.toml)"
-                    .into(),
-            ))
+        let mut searched = Vec::new();
+        for var in ["LOCALAPPDATA", "ProgramFiles(x86)", "ProgramFiles"] {
+            if let Some(base) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                let versions = PathBuf::from(base).join("Roblox").join("Versions");
+                if let Some(found) = newest_studio_exe(&versions) {
+                    return Ok(found);
+                }
+                searched.push(versions.display().to_string());
+            }
         }
+        Err(ToolError::new(format!(
+            "cannot find RobloxStudioBeta.exe (searched: {}) — is Studio installed? (or set \
+             `[studio] executable` in lest.toml)",
+            searched.join(", ")
+        )))
+    } else if cfg!(target_os = "macos") {
+        let system = PathBuf::from("/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio");
+        if system.is_file() {
+            return Ok(system);
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let user = PathBuf::from(home)
+                .join("Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio");
+            if user.is_file() {
+                return Ok(user);
+            }
+        }
+        Err(ToolError::new(
+            "cannot find Roblox Studio in /Applications or ~/Applications — is it installed? (or \
+             set `[studio] executable` in lest.toml)",
+        ))
     } else {
-        Err(ToolError(
+        Err(ToolError::new(
             "Roblox Studio does not run on this platform — the studio backend needs Windows or \
-             macOS (engine suites can still run anywhere through the cloud backend)"
-                .into(),
+             macOS (engine suites can still run anywhere through the cloud backend)",
         ))
     }
 }
 
-/// The newest per-version directory containing the Studio binary. Roblox
-/// installs each build under Versions/<hash>/; modification time picks the
-/// current one.
+/// The newest per-version directory containing `RobloxStudioBeta.exe`, ordered
+/// by the executable's own modification time (not the directory mtime, which
+/// crash logs or temp files can bump in older version folders).
 fn newest_studio_exe(versions: &Path) -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for entry in std::fs::read_dir(versions).ok()? {
         let Ok(entry) = entry else { continue };
         let exe = entry.path().join("RobloxStudioBeta.exe");
         if exe.is_file() {
-            let modified = entry
+            let modified = exe
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
@@ -428,19 +429,9 @@ fn newest_studio_exe(versions: &Path) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
-/// Recovers a marker-carrying message from a CSV row, tolerating the raw
-/// format too.
-///
-/// Studio requires `--outputFile` to be a `.csv`, so a protocol line may
-/// arrive wrapped as a quoted CSV field — where the field is enclosed in
-/// `"` and every interior `"` is doubled, which would corrupt the event
-/// JSON if fed to the decoder as-is. The rule: find the earliest marker;
-/// if the character before it opens a quoted field, un-double quotes and
-/// stop at the field's closing quote (dropping trailing columns);
-/// otherwise return the line from the marker's start unchanged, which also
-/// handles an unquoted or raw-text format byte-for-byte. Lines with no
-/// marker pass through untouched (ordinary output either way).
-fn unwrap_csv_field(line: &str) -> String {
+/// Recovers a marker-carrying message from a Studio `.log` row (plain text or
+/// RFC 4180 CSV with doubled quotes), borrowing zero-copy when no unquoting is needed.
+fn unwrap_csv_field(line: &str) -> Cow<'_, str> {
     let marker_at = [
         line.find(SENTINEL),
         line.find(SPEC_SENTINEL),
@@ -450,11 +441,12 @@ fn unwrap_csv_field(line: &str) -> String {
     .flatten()
     .min();
     let Some(marker_at) = marker_at else {
-        return line.to_string();
+        return Cow::Borrowed(line);
     };
-    let quoted = line[..marker_at].ends_with('"');
-    if !quoted {
-        return line.to_string();
+    let prefix = &line[..marker_at];
+    let in_quoted = prefix.bytes().filter(|&b| b == b'"').count() % 2 == 1;
+    if !in_quoted {
+        return Cow::Borrowed(&line[marker_at..]);
     }
     let mut out = String::with_capacity(line.len() - marker_at);
     let mut chars = line[marker_at..].chars().peekable();
@@ -464,15 +456,13 @@ fn unwrap_csv_field(line: &str) -> String {
                 chars.next();
                 out.push('"');
             } else {
-                // The field's closing quote: whatever follows is other
-                // CSV columns, not message text.
                 break;
             }
         } else {
             out.push(ch);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Decodes output-file sentinel lines into protocol events, tracking the
@@ -527,7 +517,7 @@ impl<'p> LineDecoder<'p> {
                         self.current_spec = Some(index);
                         Ok(())
                     }
-                    None => Err(ToolError(format!(
+                    None => Err(ToolError::new(format!(
                         "Studio's output carries the spec-boundary marker \"{raw}\", which is \
                          not a 1-based index into suite \"{}\"'s {} spec file(s) — the bundle \
                          and the CLI disagree about the spec list",
@@ -540,7 +530,7 @@ impl<'p> LineDecoder<'p> {
                 passthrough(leading);
                 self.saw_protocol = true;
                 let event = serde_json::from_str::<Event>(json).map_err(|err| {
-                    ToolError(format!(
+                    ToolError::new(format!(
                         "undecodable protocol line in Studio's output while running suite \
                          \"{}\": {err}",
                         self.plan.name
@@ -551,7 +541,7 @@ impl<'p> LineDecoder<'p> {
                 } = event
                 {
                     check_protocol_version(protocol_version).map_err(|mismatch| {
-                        ToolError(format!(
+                        ToolError::new(format!(
                             "framework/CLI protocol mismatch from the Studio run: {mismatch}"
                         ))
                     })?;
@@ -598,7 +588,7 @@ mod tests {
             coverage: false,
             rojo_project: None,
             studio_executable: None,
-            gargantuan_binary: None,
+            dotenv: std::collections::HashMap::new(),
         }
     }
 
@@ -738,12 +728,18 @@ mod tests {
             ),
             r#"@@LEST@@{"kind":"test_pass","name":"a"}"#
         );
-        // Unquoted field: returned unchanged (raw format, or CSV without
-        // quoting); the decoder's own tolerance handles trailing columns.
+        // Unquoted field: strips CSV column prefix before the marker.
         assert_eq!(unwrap_csv_field("@@LEST_SPEC@@1"), "@@LEST_SPEC@@1");
         assert_eq!(
             unwrap_csv_field("12:00:01,Output,@@LEST_STUDIO_DONE@@"),
-            "12:00:01,Output,@@LEST_STUDIO_DONE@@"
+            "@@LEST_STUDIO_DONE@@"
+        );
+        // Quoted field with leading text inside the quoted cell.
+        assert_eq!(
+            unwrap_csv_field(
+                r#"12:00:01.234,Output,"prefix @@LEST@@{""kind"":""test_pass""}",Server"#
+            ),
+            r#"@@LEST@@{"kind":"test_pass"}"#
         );
         // No marker: ordinary output, untouched.
         assert_eq!(unwrap_csv_field("plain chatter"), "plain chatter");
@@ -774,8 +770,8 @@ mod tests {
         std::fs::write(&file, "x").unwrap();
 
         let with_file = PlaceTarget {
-            universe_id: Some("1".into()),
-            place_id: Some("2".into()),
+            universe_id: Some(crate::config::RobloxId::parse("1", "universe_id").unwrap()),
+            place_id: Some(crate::config::RobloxId::parse("2", "place_id").unwrap()),
             file: Some("place.rbxl".into()),
             rojo: None,
         };
@@ -785,8 +781,8 @@ mod tests {
         );
 
         let published = PlaceTarget {
-            universe_id: Some("1".into()),
-            place_id: Some("2".into()),
+            universe_id: Some(crate::config::RobloxId::parse("1", "universe_id").unwrap()),
+            place_id: Some(crate::config::RobloxId::parse("2", "place_id").unwrap()),
             file: None,
             rojo: None,
         };

@@ -23,15 +23,18 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::report::{check_protocol_version, Event, Failure};
-use crate::resolve::{normalize, on_disk_spelling, Resolved, Resolver};
-use mlua::{chunk::Compiler, Error as LuaError, Function, Lua, Table, Value, VmState};
+use crate::report::{Event, Failure, check_protocol_version};
+use crate::resolve::{
+    ResolveError, Resolved, Resolver, VirtualDataModel, normalize, on_disk_spelling,
+};
+use mlua::luau::InterruptHandle;
+use mlua::{Error as LuaError, Function, Lua, Table, Value, VmState, chunk::Compiler};
 
-use crate::backend::{display_rel, EventSink, SuitePlan};
+use crate::backend::{EventSink, SuitePlan, display_rel};
 use crate::error::ToolError;
 
 /// Per-file instrumentable line → hit count, aggregated for a whole run.
@@ -69,14 +72,19 @@ pub fn run(
     on_event: &mut EventSink,
     mut coverage_out: Option<&mut CoverageMap>,
 ) -> Result<(), ToolError> {
+    let place: Option<Result<Arc<VirtualDataModel>, ResolveError>> = plan
+        .rojo_project
+        .as_deref()
+        .map(|project| VirtualDataModel::from_project_file(project).map(Arc::new));
+    let watchdog = Watchdog::start(plan.timeout);
     let workers = effective_workers(plan);
     let results = if workers <= 1 {
         plan.specs
             .iter()
-            .map(|spec| run_spec_file(plan, spec))
+            .map(|spec| run_spec_caught(plan, spec, place.as_ref(), &watchdog))
             .collect::<Vec<_>>()
     } else {
-        run_parallel(plan, workers)
+        run_parallel(plan, workers, place.as_ref(), &watchdog)
     };
 
     // A run that loaded spec files but never produced one test outcome means
@@ -87,7 +95,7 @@ pub fn run(
 
     for (spec, result) in plan.specs.iter().zip(results) {
         let (events, coverage) = result.map_err(|e| {
-            ToolError(format!(
+            ToolError::new(format!(
                 "cannot run {} on the native backend: {e}",
                 display_rel(spec, &plan.root)
             ))
@@ -98,7 +106,7 @@ pub fn run(
             } = event
             {
                 check_protocol_version(*protocol_version).map_err(|e| {
-                    ToolError(format!(
+                    ToolError::new(format!(
                         "framework/CLI protocol mismatch in {}: {e}",
                         display_rel(spec, &plan.root)
                     ))
@@ -121,7 +129,7 @@ pub fn run(
     // guard — the CLI reports the no-match case itself, with a message that
     // names the real cause instead of blaming the framework.
     if !plan.specs.is_empty() && outcomes == 0 && plan.name_filter.is_none() {
-        return Err(ToolError(format!(
+        return Err(ToolError::new(format!(
             "native suite \"{}\" ran {} spec file(s) but produced no test outcomes — the specs \
              likely registered nothing, or reached a second copy of lest/core",
             plan.name,
@@ -155,37 +163,28 @@ fn effective_workers(plan: &SuitePlan) -> usize {
 /// Work-steals spec files across a scoped thread pool. Each worker owns its
 /// VMs outright (`Lua` never crosses threads); results are collected per
 /// file and replayed in file order so output stays deterministic.
-fn run_parallel(plan: &SuitePlan, workers: usize) -> Vec<SpecResult> {
+fn run_parallel(
+    plan: &SuitePlan,
+    workers: usize,
+    place: Option<&Result<Arc<VirtualDataModel>, ResolveError>>,
+    watchdog: &Watchdog,
+) -> Vec<SpecResult> {
     let next = AtomicUsize::new(0);
     let slots: Mutex<Vec<Option<SpecResult>>> =
         Mutex::new((0..plan.specs.len()).map(|_| None).collect());
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                let index = next.fetch_add(1, Ordering::SeqCst);
-                if index >= plan.specs.len() {
-                    break;
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= plan.specs.len() {
+                        break;
+                    }
+                    let result = run_spec_caught(plan, &plan.specs[index], place, watchdog);
+                    let mut slots = slots.lock().unwrap_or_else(PoisonError::into_inner);
+                    slots[index] = Some(result);
                 }
-                // A panic anywhere under `run_spec_file` (mlua, the resolver, a
-                // slice index) would otherwise unwind the worker, poison the
-                // mutex, and abort the whole process with exit 101 — no
-                // reporter footer, and every spec that already finished lost.
-                // Contained here it becomes one spec's tool error instead, and
-                // the exit-code policy still applies.
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_spec_file(plan, &plan.specs[index])
-                }))
-                .unwrap_or_else(|payload| {
-                    Err(ToolError(format!(
-                        "the native worker panicked: {}",
-                        panic_message(&*payload)
-                    )))
-                });
-                // Tolerate a poisoned mutex: another worker panicking must not
-                // discard the results this one just produced.
-                let mut slots = slots.lock().unwrap_or_else(PoisonError::into_inner);
-                slots[index] = Some(result);
             });
         }
     });
@@ -210,38 +209,209 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-fn run_spec_file(plan: &SuitePlan, spec: &Path) -> SpecResult {
+const VM_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
+
+fn now_nanos(origin: Instant) -> u64 {
+    u64::try_from(origin.elapsed().as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// Shared deadline slot watched by [`Watchdog`] for a single VM.
+/// `deadline_nanos == 0` means disarmed; otherwise it is nanoseconds since
+/// `Watchdog::origin` (`>= 1`).
+struct DeadlineSlot {
+    deadline_nanos: AtomicU64,
+    handle: InterruptHandle,
+}
+
+impl DeadlineSlot {
+    fn arm_after(&self, origin: Instant, timeout: Duration) {
+        let now = now_nanos(origin);
+        let delta = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        self.deadline_nanos
+            .store(now.saturating_add(delta).max(1), Ordering::Release);
+    }
+
+    fn clear(&self) {
+        self.deadline_nanos.store(0, Ordering::Release);
+    }
+}
+
+struct WatchdogState {
+    shutdown: bool,
+    slots: Vec<Arc<DeadlineSlot>>,
+}
+
+/// Single per-suite watchdog thread that leaves Luau's native `interrupt`
+/// callback unset while tests run within budget (zero safepoint overhead) and
+/// only arms `InterruptHandle` after a VM's deadline expires.
+struct Watchdog {
+    origin: Instant,
+    shared: Arc<(Mutex<WatchdogState>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct SlotGuard {
+    slot: Arc<DeadlineSlot>,
+    shared: Arc<(Mutex<WatchdogState>, Condvar)>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.slot.clear();
+        self.slot.handle.disarm();
+        let (lock, _) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.slots.retain(|entry| !Arc::ptr_eq(entry, &self.slot));
+    }
+}
+
+impl Watchdog {
+    fn start(timeout: Duration) -> Self {
+        let origin = Instant::now();
+        let shared = Arc::new((
+            Mutex::new(WatchdogState {
+                shutdown: false,
+                slots: Vec::new(),
+            }),
+            Condvar::new(),
+        ));
+        let poll = (timeout / 4).clamp(Duration::from_millis(1), Duration::from_millis(25));
+        let recheck = poll.min(Duration::from_millis(20));
+        let thread_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("lest-watchdog".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*thread_shared;
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if state.shutdown {
+                        return;
+                    }
+                    let now = now_nanos(origin);
+                    let mut min_wait = poll;
+                    for slot in &state.slots {
+                        let deadline = slot.deadline_nanos.load(Ordering::Acquire);
+                        if deadline == 0 {
+                            continue;
+                        }
+                        if now >= deadline {
+                            slot.handle.arm();
+                            min_wait = min_wait.min(recheck);
+                        } else {
+                            let remaining =
+                                Duration::from_nanos(deadline - now).max(Duration::from_millis(1));
+                            min_wait = min_wait.min(remaining);
+                        }
+                    }
+                    let (next_state, _) = cvar
+                        .wait_timeout(state, min_wait)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state = next_state;
+                }
+            })
+            .ok();
+        Self {
+            origin,
+            shared,
+            thread,
+        }
+    }
+
+    fn register(&self, handle: InterruptHandle) -> SlotGuard {
+        let slot = Arc::new(DeadlineSlot {
+            deadline_nanos: AtomicU64::new(0),
+            handle,
+        });
+        let (lock, _) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.slots.push(Arc::clone(&slot));
+        drop(state);
+        SlotGuard {
+            slot,
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.shutdown = true;
+        cvar.notify_all();
+        drop(state);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_spec_caught(
+    plan: &SuitePlan,
+    spec: &Path,
+    place: Option<&Result<Arc<VirtualDataModel>, ResolveError>>,
+    watchdog: &Watchdog,
+) -> SpecResult {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_spec_file(plan, spec, place, watchdog)
+    }))
+    .unwrap_or_else(|payload| {
+        Err(ToolError::new(format!(
+            "the native worker panicked: {}",
+            panic_message(&*payload)
+        )))
+    })
+}
+
+fn run_spec_file(
+    plan: &SuitePlan,
+    spec: &Path,
+    place: Option<&Result<Arc<VirtualDataModel>, ResolveError>>,
+    watchdog: &Watchdog,
+) -> SpecResult {
     let lua = Lua::new();
+    let _ = lua.set_memory_limit(VM_MEMORY_LIMIT_BYTES);
     if plan.coverage {
         // Statement-level coverage is enough for line hits and keeps the
         // recorded data small; expression coverage (level 2) is verbose.
         lua.set_compiler(Compiler::new().set_coverage_level(1));
     }
     let timeout = plan.timeout;
-    let deadline = Rc::new(Cell::new(Instant::now() + timeout));
+    let origin = watchdog.origin;
     // Timeout detection is this flag, never the error message text: a test
     // that raises the same phrase the interrupt uses must not be misreported
     // as a timeout, so only the interrupt path may arm it.
     let timed_out = Rc::new(Cell::new(false));
+    let slot_ref: Rc<RefCell<Option<Arc<DeadlineSlot>>>> = Rc::new(RefCell::new(None));
 
-    {
-        let deadline = Rc::clone(&deadline);
+    let handle = {
         let timed_out = Rc::clone(&timed_out);
-        lua.set_interrupt(move |_| {
-            if Instant::now() >= deadline.get() {
-                // Defuse before erroring so the runner's bookkeeping after
-                // the failed test does not immediately trip the interrupt
-                // again; the next test_start re-arms it.
-                deadline.set(Instant::now() + Duration::from_secs(3600));
-                timed_out.set(true);
-                return Err(LuaError::RuntimeError(format!(
-                    "test timed out after {}ms",
-                    timeout.as_millis()
-                )));
+        let slot_ref = Rc::clone(&slot_ref);
+        lua.set_interrupt_oneshot(move |_| {
+            let Some(slot) = slot_ref.borrow().clone() else {
+                return Ok(VmState::Continue);
+            };
+            let deadline = slot.deadline_nanos.load(Ordering::Acquire);
+            if deadline == 0 || now_nanos(origin) < deadline {
+                return Ok(VmState::Continue);
             }
-            Ok(VmState::Continue)
-        });
-    }
+            if timed_out.get() {
+                // Strike 2: user code swallowed Strike 1 in a `pcall`; keep
+                // re-arming until execution unwinds out of the runaway test.
+                slot.handle.arm();
+            } else {
+                timed_out.set(true);
+            }
+            Err(LuaError::RuntimeError(format!(
+                "test timed out after {}ms",
+                timeout.as_millis()
+            )))
+        })
+    };
+    let slot_guard = watchdog.register(handle);
+    *slot_ref.borrow_mut() = Some(Arc::clone(&slot_guard.slot));
 
     let loader = Rc::new(Loader {
         stack: RefCell::new(Vec::new()),
@@ -249,7 +419,7 @@ fn run_spec_file(plan: &SuitePlan, spec: &Path) -> SpecResult {
         coverage: plan.coverage,
         functions: RefCell::new(Vec::new()),
         spellings: RefCell::new(HashMap::new()),
-        resolver: Resolver::new(),
+        resolver: Resolver::with_place_result(place.cloned()),
     });
 
     let require = {
@@ -275,14 +445,14 @@ fn run_spec_file(plan: &SuitePlan, spec: &Path) -> SpecResult {
                 Err(err) => Err(LuaError::runtime(err.to_string())),
             }
         })
-        .map_err(|e| ToolError(format!("cannot install require into the VM: {e}")))?
+        .map_err(|e| ToolError::new(format!("cannot install require into the VM: {e}")))?
     };
     lua.globals()
         .set("require", require)
-        .map_err(|e| ToolError(e.to_string()))?;
+        .map_err(|e| ToolError::new(e.to_string()))?;
 
     let core_value = load_module(&lua, &loader, &plan.core_entry).map_err(|e| {
-        ToolError(format!(
+        ToolError::new(format!(
             "cannot load lest/core from {}: {e}",
             plan.core_entry.display()
         ))
@@ -290,22 +460,24 @@ fn run_spec_file(plan: &SuitePlan, spec: &Path) -> SpecResult {
     let core = match core_value {
         Value::Table(table) => table,
         other => {
-            return Err(ToolError(format!(
+            return Err(ToolError::new(format!(
                 "lest/core returned a {} instead of a table",
                 other.type_name()
-            )))
+            )));
         }
     };
     core.get::<Function>("reset")
         .and_then(|f| f.call::<()>(()))
-        .map_err(|e| ToolError(format!("cannot reset lest/core: {e}")))?;
+        .map_err(|e| ToolError::new(format!("cannot reset lest/core: {e}")))?;
 
     let events: Rc<RefCell<Vec<Event>>> = Rc::new(RefCell::new(Vec::new()));
 
     // Collection phase: loading the spec registers its tests. A spec that
     // fails to load is a failing spec, not a broken tool.
-    deadline.set(Instant::now() + timeout);
+    slot_guard.slot.arm_after(origin, timeout);
     if let Err(load_err) = load_module(&lua, &loader, spec) {
+        slot_guard.slot.clear();
+        slot_guard.slot.handle.disarm();
         events.borrow_mut().push(Event::TestFail {
             path: vec![display_rel(spec, &plan.root)],
             name: "(load)".to_string(),
@@ -317,42 +489,51 @@ fn run_spec_file(plan: &SuitePlan, spec: &Path) -> SpecResult {
             origin: None,
         });
         let collected = std::mem::take(&mut *events.borrow_mut());
+        lua.remove_interrupt();
         return Ok((collected, collect_coverage(plan, &loader)));
     }
 
     let emit = {
         let events = Rc::clone(&events);
-        let deadline = Rc::clone(&deadline);
         let timed_out = Rc::clone(&timed_out);
+        let slot = Arc::clone(&slot_guard.slot);
         lua.create_function(move |_, table: Table| {
             let event = event_from_table(&table).map_err(LuaError::runtime)?;
-            if matches!(event, Event::TestStart { .. }) {
-                deadline.set(Instant::now() + timeout);
-                // Disarm alongside the re-arm: a timeout an earlier test's
-                // pcall swallowed must not relabel a later, unrelated abort.
-                timed_out.set(false);
+            match event {
+                Event::TestStart { .. }
+                | Event::TestPass { .. }
+                | Event::TestFail { .. }
+                | Event::TestSkip { .. } => {
+                    timed_out.set(false);
+                    slot.handle.disarm();
+                    slot.arm_after(origin, timeout);
+                }
+                _ => {}
             }
             events.borrow_mut().push(event);
             Ok(())
         })
-        .map_err(|e| ToolError(e.to_string()))?
+        .map_err(|e| ToolError::new(e.to_string()))?
     };
 
     let options = match &plan.name_filter {
         Some(filter) => {
-            let table = lua.create_table().map_err(|e| ToolError(e.to_string()))?;
+            let table = lua
+                .create_table()
+                .map_err(|e| ToolError::new(e.to_string()))?;
             table
                 .set("nameFilter", filter.as_str())
-                .map_err(|e| ToolError(e.to_string()))?;
+                .map_err(|e| ToolError::new(e.to_string()))?;
             Value::Table(table)
         }
         None => Value::Nil,
     };
 
-    deadline.set(Instant::now() + timeout);
     // A timeout swallowed by a pcall during collection must not pre-arm the
     // flag before a single test has run.
     timed_out.set(false);
+    slot_guard.slot.handle.disarm();
+    slot_guard.slot.arm_after(origin, timeout);
     if let Err(err) = core
         .get::<Function>("run")
         .and_then(|f| f.call::<()>((emit, options)))
@@ -379,13 +560,16 @@ fn run_spec_file(plan: &SuitePlan, spec: &Path) -> SpecResult {
                 origin: None,
             });
         } else {
-            return Err(ToolError(format!("test run aborted: {message}")));
+            return Err(ToolError::new(format!("test run aborted: {message}")));
         }
     }
 
     // Take rather than clone: the Rc is still shared with the `emit` closure the
     // VM holds, so `try_unwrap` is not available and a full clone of every
     // event would be pure waste.
+    slot_guard.slot.clear();
+    slot_guard.slot.handle.disarm();
+    lua.remove_interrupt();
     let collected = std::mem::take(&mut *events.borrow_mut());
     Ok((collected, collect_coverage(plan, &loader)))
 }
@@ -434,25 +618,27 @@ fn load_module(lua: &Lua, loader: &Loader, path: &Path) -> mlua::Result<Value> {
     // Windows editors love UTF-8 BOMs; the Luau parser does not.
     let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
 
+    struct StackGuard<'a>(&'a RefCell<Vec<PathBuf>>);
+    impl Drop for StackGuard<'_> {
+        fn drop(&mut self) {
+            self.0.borrow_mut().pop();
+        }
+    }
+
     loader.stack.borrow_mut().push(key.clone());
-    // Compile to a retainable function so coverage can be read back after the
-    // run; calling it runs the module body exactly as `eval` would.
-    let function = lua
+    let _stack_guard = StackGuard(&loader.stack);
+    let compiled = lua
         .load(source)
         .set_name(format!("@{}", path.display()))
         .into_function();
-    let result = function.and_then(|f| {
+    let result = compiled.and_then(|f| {
+        let value = f.call::<Value>(())?;
         if loader.coverage {
-            // Attribution is not identity: coverage display paths and the
-            // case-sensitive `[coverage] exclude` globs (`Packages/**`) need
-            // the on-disk spelling, so the folded key must never leak into
-            // the coverage map.
             let attribution = attribution_spelling(loader, &key, path);
-            loader.functions.borrow_mut().push((attribution, f.clone()));
+            loader.functions.borrow_mut().push((attribution, f));
         }
-        f.call::<Value>(())
+        Ok(value)
     });
-    loader.stack.borrow_mut().pop();
 
     let value = result?;
     loader.cache.borrow_mut().insert(key, value.clone());
@@ -570,6 +756,7 @@ fn get_bool(table: &Table, key: &str) -> Result<bool, String> {
 fn get_f64(table: &Table, key: &str) -> Result<f64, String> {
     table
         .get::<f64>(key)
+        .map(|v| if v.is_finite() { v } else { 0.0 })
         .map_err(|e| format!("event field \"{key}\": {e}"))
 }
 
@@ -583,7 +770,7 @@ fn get_path(table: &Table) -> Result<Vec<String>, String> {
     let path: Table = table
         .get("path")
         .map_err(|e| format!("event field \"path\": {e}"))?;
-    let mut segments = Vec::new();
+    let mut segments = Vec::with_capacity(path.raw_len());
     for segment in path.sequence_values::<String>() {
         segments.push(segment.map_err(|e| format!("event field \"path\": {e}"))?);
     }
@@ -633,7 +820,7 @@ mod tests {
             coverage: true,
             rojo_project: None,
             studio_executable: None,
-            gargantuan_binary: None,
+            dotenv: HashMap::new(),
         };
         // On case-insensitive hosts, hand the loader a deliberately mangled
         // spelling — the filesystem still finds the file, and attribution must
@@ -643,7 +830,8 @@ mod tests {
         } else {
             spec.clone()
         };
-        let (_events, coverage) = run_spec_file(&plan, &spec_arg).unwrap();
+        let watchdog = Watchdog::start(plan.timeout);
+        let (_events, coverage) = run_spec_file(&plan, &spec_arg, None, &watchdog).unwrap();
 
         let displays: Vec<String> = coverage
             .keys()
@@ -695,9 +883,10 @@ mod tests {
             coverage: false,
             rojo_project: None,
             studio_executable: None,
-            gargantuan_binary: None,
+            dotenv: HashMap::new(),
         };
-        let (events, _coverage) = run_spec_file(&plan, &spec).unwrap();
+        let watchdog = Watchdog::start(plan.timeout);
+        let (events, _coverage) = run_spec_file(&plan, &spec, None, &watchdog).unwrap();
         // The cycle surfaces as the spec's load failure — and it must be
         // caught *at the spec*: an unfolded spec key would miss the cycle
         // check there, re-execute the spec body, and only trip on the helper
@@ -710,6 +899,194 @@ mod tests {
                         && message.to_lowercase().contains("loop.spec")
             )),
             "expected a cyclic-require load failure at the spec: {events:?}"
+        );
+    }
+
+    #[test]
+    fn native_resolves_game_and_luaurc_game_aliases_via_rojo_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("core/init.luau"), FAKE_CORE);
+        write(
+            &root.join("src/shared/Value.luau"),
+            "return { answer = 42 }\n",
+        );
+        write(
+            &root.join(".luaurc"),
+            r#"{ "aliases": { "shared": "@game/ReplicatedStorage/Shared" } }"#,
+        );
+        write(
+            &root.join("default.project.json"),
+            r#"{
+                "name": "native-game",
+                "tree": {
+                    "ReplicatedStorage": {
+                        "Shared": { "$path": "src/shared" }
+                    }
+                }
+            }"#,
+        );
+        write(
+            &root.join("Specs/Game.spec.luau"),
+            "local a = require('@game/ReplicatedStorage/Shared/Value')\n\
+             local b = require('@shared/Value')\n\
+             assert(a == b and a.answer == 42)\n\
+             return nil\n",
+        );
+
+        let spec = root.join("Specs/Game.spec.luau");
+        let plan_with_rojo = SuitePlan {
+            name: "unit".to_string(),
+            specs: vec![spec.clone()],
+            root: root.to_path_buf(),
+            core_entry: normalize(&root.join("core/init.luau")),
+            timeout: Duration::from_secs(5),
+            workers: 1,
+            name_filter: None,
+            coverage: false,
+            rojo_project: Some(root.join("default.project.json")),
+            studio_executable: None,
+            dotenv: HashMap::new(),
+        };
+        let place = Some(
+            VirtualDataModel::from_project_file(&root.join("default.project.json")).map(Arc::new),
+        );
+        let watchdog = Watchdog::start(plan_with_rojo.timeout);
+        let (events, _) = run_spec_file(&plan_with_rojo, &spec, place.as_ref(), &watchdog).unwrap();
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::TestFail { .. })),
+            "expected @game requires to load cleanly: {events:?}"
+        );
+
+        let (events_no_rojo, _) = run_spec_file(&plan_with_rojo, &spec, None, &watchdog).unwrap();
+        assert!(
+            events_no_rojo.iter().any(|e| matches!(
+                e,
+                Event::TestFail { failure: Failure::Error { message, .. }, .. }
+                    if message.contains("[place] rojo")
+            )),
+            "expected clear error without rojo project: {events_no_rojo:?}"
+        );
+    }
+
+    #[test]
+    fn watchdog_times_out_infinite_loop_and_runs_subsequent_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let core_entry =
+            normalize(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("luau/core/init.luau"));
+        let core_dir = core_entry.parent().unwrap();
+        write(
+            &root.join(".luaurc"),
+            &format!(
+                r#"{{ "aliases": {{ "lest": "{}" }} }}"#,
+                core_dir.display().to_string().replace('\\', "/")
+            ),
+        );
+        let spec = root.join("timeout.spec.luau");
+        write(
+            &spec,
+            "local Lest = require('@lest')\n\
+             Lest.it('hangs', function ()\n\
+             \twhile true do end\n\
+             end)\n\
+             Lest.it('passes after timeout', function ()\n\
+             \tLest.expect(1 + 1).toBe(2)\n\
+             end)\n\
+             return nil\n",
+        );
+        let plan = SuitePlan {
+            name: "unit".to_string(),
+            specs: vec![spec.clone()],
+            root: root.to_path_buf(),
+            core_entry,
+            timeout: Duration::from_millis(50),
+            workers: 1,
+            name_filter: None,
+            coverage: false,
+            rojo_project: None,
+            studio_executable: None,
+            dotenv: HashMap::new(),
+        };
+        let started = Instant::now();
+        let watchdog = Watchdog::start(plan.timeout);
+        let (events, _) = run_spec_file(&plan, &spec, None, &watchdog).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::TestFail { name, failure: Failure::Error { message, .. }, .. }
+                    if name == "hangs" && message.contains("test timed out")
+            )),
+            "expected timeout failure for `hangs`: {events:?}"
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, Event::TestPass { name, .. } if name == "passes after timeout")
+            ),
+            "expected subsequent test to pass: {events:?}"
+        );
+    }
+
+    #[test]
+    fn watchdog_breaks_out_of_pcall_swallowed_infinite_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let core_entry =
+            normalize(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("luau/core/init.luau"));
+        let core_dir = core_entry.parent().unwrap();
+        write(
+            &root.join(".luaurc"),
+            &format!(
+                r#"{{ "aliases": {{ "lest": "{}" }} }}"#,
+                core_dir.display().to_string().replace('\\', "/")
+            ),
+        );
+        let spec = root.join("pcall_timeout.spec.luau");
+        write(
+            &spec,
+            "local Lest = require('@lest')\n\
+             Lest.it('swallows in pcall', function ()\n\
+             \twhile true do\n\
+             \t\tpcall(function ()\n\
+             \t\t\twhile true do end\n\
+             \t\tend)\n\
+             \tend\n\
+             end)\n\
+             return nil\n",
+        );
+        let plan = SuitePlan {
+            name: "unit".to_string(),
+            specs: vec![spec.clone()],
+            root: root.to_path_buf(),
+            core_entry,
+            timeout: Duration::from_millis(50),
+            workers: 1,
+            name_filter: None,
+            coverage: false,
+            rojo_project: None,
+            studio_executable: None,
+            dotenv: HashMap::new(),
+        };
+        let started = Instant::now();
+        let watchdog = Watchdog::start(plan.timeout);
+        let (events, _) = run_spec_file(&plan, &spec, None, &watchdog).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "pcall-swallowed timeout took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::TestFail { failure: Failure::Error { message, .. }, .. }
+                    if message.contains("test timed out")
+            )),
+            "expected timeout failure: {events:?}"
         );
     }
 }

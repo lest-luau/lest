@@ -1,11 +1,12 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::report::{Event, Failure};
 
 pub mod cloud;
-pub mod gargantuan;
 pub mod native;
+pub mod process;
 pub mod runtime;
 pub mod studio;
 
@@ -42,11 +43,9 @@ pub struct SuitePlan {
     /// `[studio] executable` — the Roblox Studio binary, for non-standard
     /// installs. Only the studio backend consults it.
     pub studio_executable: Option<PathBuf>,
-    /// `[gargantuan] binary` — the Gargantuan engine executable. The engine
-    /// has no releases yet, so most projects must point this at a local
-    /// build; `None` falls back to `gargantuan` on PATH. Only the gargantuan
-    /// backend consults it.
-    pub gargantuan_binary: Option<PathBuf>,
+    /// Variables loaded from a project-root `.env` file without mutating
+    /// process-wide environment state. Real environment variables take priority.
+    pub dotenv: HashMap<String, String>,
 }
 
 /// Root-relative display form of a spec path, with forward slashes.
@@ -62,20 +61,18 @@ pub struct SuitePlan {
 pub fn display_rel(path: &Path, root: &Path) -> String {
     let norm_path = crate::resolve::normalize(path);
     let norm_root = crate::resolve::normalize(root);
-    let depth = match norm_path.strip_prefix(&norm_root) {
-        Ok(rel) => rel.components().count(),
-        Err(_) => norm_path.components().count(),
-    };
-    // Take the same number of trailing components from the un-folded path.
-    // `normalize` is component-preserving for the absolute, already-clean paths
-    // that reach here, so the counts line up.
-    let components: Vec<_> = path.components().collect();
-    let start = components.len().saturating_sub(depth);
-    components[start..]
-        .iter()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+    if let Ok(rel) = norm_path.strip_prefix(&norm_root) {
+        let depth = rel.components().count();
+        let components: Vec<_> = path.components().collect();
+        let start = components.len().saturating_sub(depth);
+        return components[start..]
+            .iter()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+    }
+    // Outside `root`: emit forward-slashed normalized path without joining RootDir with `/`.
+    norm_path.to_string_lossy().replace('\\', "/")
 }
 
 /// Builds the string for a `require()` in a file living in `from_dir`,
@@ -116,7 +113,7 @@ pub fn relative_path(from: &Path, to: &Path) -> Option<String> {
         return Some(".".to_string());
     }
     let joined = parts.join("/");
-    Some(if joined.starts_with("..") {
+    Some(if from.len() > common {
         joined
     } else {
         format!("./{joined}")
@@ -131,6 +128,8 @@ fn fold_path_char(c: char) -> char {
     if c == '\\' {
         '/'
     } else if CASE_INSENSITIVE_PATHS {
+        // Use ASCII lowercase for single-char matching (matches Unicode for all
+        // ASCII path chars and avoids multi-char expansion index drift).
         c.to_ascii_lowercase()
     } else {
         c
@@ -138,13 +137,20 @@ fn fold_path_char(c: char) -> char {
 }
 
 /// The folded form of `path` plus a trailing separator, ready for
-/// [`match_path_prefix`]. The trailing separator is what keeps a root of
-/// `/proj/app` from matching inside `/proj/appendix`.
+/// [`match_path_prefix`]. Strips existing trailing separators first so roots
+/// like `/` or `C:\` do not produce a double separator that fails to match.
 fn fold_needle(path: &Path) -> Vec<char> {
-    format!("{}/", path.display())
+    let mut chars: Vec<char> = path
+        .display()
+        .to_string()
         .chars()
         .map(fold_path_char)
-        .collect()
+        .collect();
+    while chars.last() == Some(&'/') {
+        chars.pop();
+    }
+    chars.push('/');
+    chars
 }
 
 /// Matches `needle` (a folded path) at `chars[start..]`, comparing case- and
@@ -186,13 +192,29 @@ pub fn strip_root(text: &str, root: &Path) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
-        match match_path_prefix(&chars, i, &needle) {
-            Some(next) => i = next,
-            None => {
-                out.push(chars[i]);
-                i += 1;
-            }
+        let left_ok = i == 0
+            || matches!(
+                chars[i - 1],
+                ' ' | '\t'
+                    | '\n'
+                    | '\r'
+                    | '\''
+                    | '"'
+                    | '`'
+                    | '('
+                    | '['
+                    | '{'
+                    | ','
+                    | ':'
+                    | ';'
+                    | '@'
+            );
+        if left_ok && let Some(next) = match_path_prefix(&chars, i, &needle) {
+            i = next;
+            continue;
         }
+        out.push(chars[i]);
+        i += 1;
     }
     out
 }
@@ -241,7 +263,7 @@ pub fn polish_failure(failure: &mut Failure, root: &Path, core_entry: &Path) {
                 let embedded = message[split + 1..]
                     .strip_prefix("stack traceback:")
                     .unwrap_or(&message[split + 1..])
-                    .trim_matches('\n')
+                    .trim_matches(['\r', '\n'])
                     .to_string();
                 message.truncate(split);
                 message.truncate(message.trim_end().len());
@@ -286,10 +308,10 @@ fn filter_trace(trace: &str, root: &Path, core_dir: Option<&Path>) -> String {
             if frame.is_empty() || frame.starts_with("[C]") {
                 return None;
             }
-            if let (Some(dir), Some(rel)) = (core_dir, &core_rel) {
-                if starts_with_path(frame, dir) || starts_with_path(frame, rel) {
-                    return None;
-                }
+            if let (Some(dir), Some(rel)) = (core_dir, &core_rel)
+                && (starts_with_path(frame, dir) || starts_with_path(frame, rel))
+            {
+                return None;
             }
             Some(frame.to_string())
         })

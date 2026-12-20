@@ -20,6 +20,7 @@ use crate::error::ToolError;
 struct Detected {
     lune: bool,
     lute: bool,
+    zune: bool,
     rojo: bool,
     has_specs: bool,
 }
@@ -46,11 +47,7 @@ struct Answers {
 fn prompt_style(color: bool) -> RenderConfig<'static> {
     let plain = !color;
     let glyph = |styled: Styled<&'static str>, color: Color| {
-        if plain {
-            styled
-        } else {
-            styled.with_fg(color)
-        }
+        if plain { styled } else { styled.with_fg(color) }
     };
     let sheet = |color: Color| {
         if plain {
@@ -91,7 +88,7 @@ fn prompt_style(color: bool) -> RenderConfig<'static> {
 /// text on stdout — no styling to switch off there.
 pub fn run(yes: bool, no_color: bool) -> Result<(), ToolError> {
     let cwd = std::env::current_dir()
-        .map_err(|e| ToolError(format!("cannot determine working directory: {e}")))?;
+        .map_err(|e| ToolError::new(format!("cannot determine working directory: {e}")))?;
     let config_path = cwd.join("lest.toml");
     let color =
         !no_color && std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal();
@@ -101,7 +98,7 @@ pub fn run(yes: bool, no_color: bool) -> Result<(), ToolError> {
         if yes {
             // Starts with an article so the diagnostic renderer's capitalizer
             // never uppercases the deliberately lowercase file name.
-            return Err(ToolError(
+            return Err(ToolError::new(
                 "a lest.toml already exists — refusing to overwrite it with --yes".to_string(),
             ));
         }
@@ -128,7 +125,7 @@ pub fn run(yes: bool, no_color: bool) -> Result<(), ToolError> {
     };
 
     std::fs::write(&config_path, render_config(&answers))
-        .map_err(|e| ToolError(format!("cannot write {}: {e}", config_path.display())))?;
+        .map_err(|e| ToolError::new(format!("cannot write {}: {e}", config_path.display())))?;
     println!("Wrote the lest.toml manifest.");
 
     // Written eagerly rather than left to the first run: the example spec
@@ -165,7 +162,7 @@ pub fn run(yes: bool, no_color: bool) -> Result<(), ToolError> {
 }
 
 fn prompt_err(err: inquire::InquireError) -> ToolError {
-    ToolError(format!(
+    ToolError::new(format!(
         "{err} — rerun with `lest init --yes` for non-interactive defaults"
     ))
 }
@@ -176,6 +173,7 @@ fn detect(cwd: &Path, probe_runtimes: bool) -> Detected {
         // (`--yes`) will never read the answers.
         lune: probe_runtimes && runtime_available("lune"),
         lute: probe_runtimes && runtime_available("lute"),
+        zune: probe_runtimes && runtime_available("zune"),
         rojo: cwd.join("default.project.json").is_file(),
         has_specs: crate::discover::discover(cwd, &["**/*.spec.luau".to_string()])
             .map(|specs| !specs.is_empty())
@@ -225,11 +223,15 @@ fn ask(detected: &Detected) -> Result<Answers, ToolError> {
     // The options are bare backend names — what goes in the config, nothing
     // else. What is missing from PATH rides along in the help line instead of
     // ragging the list out.
-    let absent: Vec<&str> = [("lune", detected.lune), ("lute", detected.lute)]
-        .iter()
-        .filter(|(_, found)| !found)
-        .map(|(name, _)| *name)
-        .collect();
+    let absent: Vec<&str> = [
+        ("lune", detected.lune),
+        ("lute", detected.lute),
+        ("zune", detected.zune),
+    ]
+    .iter()
+    .filter(|(_, found)| !found)
+    .map(|(name, _)| *name)
+    .collect();
     let backend_help = if absent.is_empty() {
         "Suites that name no backend of their own run on this one".to_string()
     } else {
@@ -240,7 +242,7 @@ fn ask(detected: &Detected) -> Result<Answers, ToolError> {
     };
     let backend_choice = Select::new(
         "Enter the default backend for suites:",
-        vec!["native", "lune", "lute", "cloud"],
+        vec!["native", "lune", "lute", "zune", "cloud"],
     )
     .with_help_message(&backend_help)
     .prompt()
@@ -248,6 +250,7 @@ fn ask(detected: &Detected) -> Result<Answers, ToolError> {
     let backend = match backend_choice {
         "lune" => BackendKind::Lune,
         "lute" => BackendKind::Lute,
+        "zune" => BackendKind::Zune,
         "cloud" => BackendKind::Cloud,
         _ => BackendKind::Native,
     };
@@ -259,15 +262,20 @@ fn ask(detected: &Detected) -> Result<Answers, ToolError> {
         .prompt()
         .map_err(prompt_err)?;
 
-    let scripts_backend = if backend == BackendKind::Native && (detected.lune || detected.lute) {
-        // Both runtimes present means the question cannot name one, so the
-        // follow-up asks; otherwise the only candidate goes in the question.
-        let both = detected.lune && detected.lute;
-        let runtime = if detected.lute { "lute" } else { "lune" };
-        let question = if both {
+    let available_runtimes: Vec<&str> = [
+        ("lute", detected.lute),
+        ("lune", detected.lune),
+        ("zune", detected.zune),
+    ]
+    .iter()
+    .filter(|(_, found)| *found)
+    .map(|(name, _)| *name)
+    .collect();
+    let scripts_backend = if backend == BackendKind::Native && !available_runtimes.is_empty() {
+        let question = if available_runtimes.len() > 1 {
             "Add a scripts suite?".to_string()
         } else {
-            format!("Add a scripts suite using {runtime}?")
+            format!("Add a scripts suite using {}?", available_runtimes[0])
         };
         let wanted = Confirm::new(&question)
             .with_help_message(
@@ -278,23 +286,23 @@ fn ask(detected: &Detected) -> Result<Answers, ToolError> {
             .map_err(prompt_err)?;
         if !wanted {
             None
-        } else if both {
-            let runtime = Select::new(
-                "Enter the runtime for the scripts suite:",
-                vec!["lute", "lune"],
-            )
-            .with_help_message("The suite is spawned with this runtime's own binary")
-            .prompt()
-            .map_err(prompt_err)?;
-            Some(if runtime == "lune" {
-                BackendKind::Lune
-            } else {
-                BackendKind::Lute
-            })
-        } else if detected.lute {
-            Some(BackendKind::Lute)
         } else {
-            Some(BackendKind::Lune)
+            let chosen = if available_runtimes.len() > 1 {
+                Select::new(
+                    "Enter the runtime for the scripts suite:",
+                    available_runtimes,
+                )
+                .with_help_message("The suite is spawned with this runtime's own binary")
+                .prompt()
+                .map_err(prompt_err)?
+            } else {
+                available_runtimes[0]
+            };
+            Some(match chosen {
+                "lune" => BackendKind::Lune,
+                "zune" => BackendKind::Zune,
+                _ => BackendKind::Lute,
+            })
         }
     } else {
         None
@@ -533,7 +541,12 @@ fn ensure_gitignore(cwd: &Path) -> Result<(), ToolError> {
     let existing = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(ToolError(format!("cannot read {}: {err}", path.display()))),
+        Err(err) => {
+            return Err(ToolError::new(format!(
+                "cannot read {}: {err}",
+                path.display()
+            )));
+        }
     };
     let already_ignored = existing
         .lines()
@@ -548,7 +561,7 @@ fn ensure_gitignore(cwd: &Path) -> Result<(), ToolError> {
     }
     updated.push_str("/.lest\n");
     std::fs::write(&path, updated)
-        .map_err(|e| ToolError(format!("cannot write {}: {e}", path.display())))?;
+        .map_err(|e| ToolError::new(format!("cannot write {}: {e}", path.display())))?;
     println!("Added /.lest to your .gitignore.");
     Ok(())
 }
@@ -604,11 +617,16 @@ fn ensure_luaurc_alias(cwd: &Path) -> Result<bool, ToolError> {
                 embed::CORE_DIR
             );
             std::fs::write(&path, fresh)
-                .map_err(|e| ToolError(format!("cannot write {}: {e}", path.display())))?;
+                .map_err(|e| ToolError::new(format!("cannot write {}: {e}", path.display())))?;
             println!("Wrote .luaurc with the `lest` alias.");
             return Ok(true);
         }
-        Err(err) => return Err(ToolError(format!("cannot read {}: {err}", path.display()))),
+        Err(err) => {
+            return Err(ToolError::new(format!(
+                "cannot read {}: {err}",
+                path.display()
+            )));
+        }
     };
 
     let sanitized = crate::resolve::sanitize_luaurc(&existing);
@@ -653,10 +671,10 @@ fn ensure_luaurc_alias(cwd: &Path) -> Result<bool, ToolError> {
     );
 
     let mut rendered = serde_json::to_string_pretty(&value)
-        .map_err(|e| ToolError(format!("cannot render .luaurc: {e}")))?;
+        .map_err(|e| ToolError::new(format!("cannot render .luaurc: {e}")))?;
     rendered.push('\n');
     std::fs::write(&path, rendered)
-        .map_err(|e| ToolError(format!("cannot write {}: {e}", path.display())))?;
+        .map_err(|e| ToolError::new(format!("cannot write {}: {e}", path.display())))?;
     println!("Added the `lest` alias to .luaurc.");
     Ok(true)
 }
@@ -664,7 +682,7 @@ fn ensure_luaurc_alias(cwd: &Path) -> Result<bool, ToolError> {
 fn write_example(cwd: &Path, answers: &Answers, alias_active: bool) -> Result<(), ToolError> {
     let dir = cwd.join(static_prefix(&answers.include));
     std::fs::create_dir_all(&dir)
-        .map_err(|e| ToolError(format!("cannot create {}: {e}", dir.display())))?;
+        .map_err(|e| ToolError::new(format!("cannot create {}: {e}", dir.display())))?;
     let path = dir.join("example.spec.luau");
     if path.exists() {
         println!(
@@ -691,7 +709,7 @@ fn write_example(cwd: &Path, answers: &Answers, alias_active: bool) -> Result<()
          describe('example', function ()\n\tit('adds', function ()\n\t\texpect(1 + 1).toBe(2)\n\tend)\nend)\n\nreturn nil\n"
     );
     std::fs::write(&path, spec)
-        .map_err(|e| ToolError(format!("cannot write {}: {e}", path.display())))?;
+        .map_err(|e| ToolError::new(format!("cannot write {}: {e}", path.display())))?;
     println!("Wrote the example spec to {}.", path.display());
     Ok(())
 }

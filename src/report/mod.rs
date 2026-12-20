@@ -19,18 +19,18 @@ pub use coverage::{CoverageData, FileCoverage};
 // one module. `render_warning` is the crate-wide way to emit a warning:
 // callers `eprint!` the result (warnings always belong on stderr).
 pub use diagnostic::{
-    clear_stderr_note, note_to_stderr, render_diagnostic, render_warning, sentence, warn_to_stderr,
-    Severity,
+    Severity, clear_stderr_note, note_to_stderr, render_diagnostic, render_warning, sentence,
+    warn_to_stderr,
 };
 pub use event::{
-    check_protocol_version, Event, Failure, SnapshotMismatch, Totals, PROTOCOL_VERSION,
+    Event, Failure, PROTOCOL_VERSION, SnapshotMismatch, Totals, check_protocol_version,
 };
 pub use json::Json;
 pub use junit::Junit;
 // `paint`/`BOLD`/`BOLD_RED` escape the reporters so the CLI's own output —
 // clap's help and parse errors — can wear the same palette.
-pub use pretty::{paint, Pretty, BOLD, BOLD_RED};
-pub use snapshot::{diff, parse_snapshots, serialize_snapshots, SnapshotFile, SnapshotSummary};
+pub use pretty::{BOLD, BOLD_RED, Pretty, paint};
+pub use snapshot::{SnapshotFile, SnapshotSummary, diff, parse_snapshots, serialize_snapshots};
 
 // Error types named in the signatures above. Callers only ever `{e}` them, so
 // nothing imports them today — re-exported anyway so a caller that wants to

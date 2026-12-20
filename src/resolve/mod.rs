@@ -39,6 +39,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 /// Whether the host filesystem treats paths case-insensitively. Cache keys are
 /// case-folded on such hosts so differently-cased spellings share one key.
@@ -49,6 +50,7 @@ const CASE_INSENSITIVE: bool = cfg!(any(target_os = "windows", target_os = "maco
 pub enum Runtime {
     Lune,
     Lute,
+    Zune,
 }
 
 impl fmt::Display for Runtime {
@@ -56,6 +58,7 @@ impl fmt::Display for Runtime {
         match self {
             Runtime::Lune => write!(f, "lune"),
             Runtime::Lute => write!(f, "lute"),
+            Runtime::Zune => write!(f, "zune"),
         }
     }
 }
@@ -86,6 +89,18 @@ pub enum ResolveError {
     InvalidSelf {
         spec: String,
     },
+    /// `@game` or an alias targeting `@game/...` was used without a Rojo
+    /// project configured via `[place] rojo`.
+    GameAliasWithoutProject {
+        spec: String,
+    },
+    /// A `@game/...` path was malformed, climbed above the DataModel root,
+    /// did not exist in the Rojo project, or did not point at a `ModuleScript`
+    /// backed by a file on disk.
+    InvalidGamePath {
+        spec: String,
+        reason: String,
+    },
     /// An alias config (`.luaurc` or `.config.luau`) on the lookup path could
     /// not be read, parsed, or evaluated — or a directory holds both, which
     /// the Luau config RFC forbids.
@@ -102,6 +117,14 @@ pub enum ResolveError {
         spec: String,
         tried: Vec<PathBuf>,
     },
+    /// A `./` require from an init module that found nothing beside the
+    /// module's folder but would have found `suggestion` (`@self/...`) inside
+    /// it — the pre-RFC reading of init-relative requires.
+    InitRelative {
+        spec: String,
+        tried: Vec<PathBuf>,
+        suggestion: String,
+    },
 }
 
 impl fmt::Display for ResolveError {
@@ -113,28 +136,46 @@ impl fmt::Display for ResolveError {
             ),
             ResolveError::UnknownAlias { spec } => write!(
                 f,
-                "cannot resolve require(\"{spec}\"): unknown alias — not a runtime builtin (@lune/*, @lute/*), not @self, and no `.luaurc` or `.config.luau` up the tree defines it"
+                "cannot resolve require(\"{spec}\"): unknown alias — not a runtime builtin (@lune/*, @lute/*, @zune/*), not @self, and no `.luaurc` or `.config.luau` up the tree defines it"
             ),
             ResolveError::InvalidSelf { spec } => write!(
                 f,
                 "cannot resolve require(\"{spec}\"): `@self` is only valid as `@self/<module>` from within an init module"
             ),
-            ResolveError::AliasConfig { path, message } => write!(
+            ResolveError::GameAliasWithoutProject { spec } => write!(
                 f,
-                "cannot read aliases from {}: {message}",
-                path.display()
+                "cannot resolve require(\"{spec}\"): `@game` requires a Rojo project file — set `[place] rojo = \"default.project.json\"` in lest.toml"
             ),
-            ResolveError::Project { path, message } => write!(
-                f,
-                "cannot read rojo project {}: {message}",
-                path.display()
-            ),
+            ResolveError::InvalidGamePath { spec, reason } => {
+                write!(f, "cannot resolve require(\"{spec}\"): {reason}")
+            }
+            ResolveError::AliasConfig { path, message } => {
+                write!(f, "cannot read aliases from {}: {message}", path.display())
+            }
+            ResolveError::Project { path, message } => {
+                write!(f, "cannot read rojo project {}: {message}", path.display())
+            }
             ResolveError::NotFound { spec, tried } => {
                 write!(f, "cannot resolve require(\"{spec}\"): no file at")?;
                 for path in tried {
                     write!(f, "\n  {}", path.display())?;
                 }
                 Ok(())
+            }
+            ResolveError::InitRelative {
+                spec,
+                tried,
+                suggestion,
+            } => {
+                write!(f, "cannot resolve require(\"{spec}\"): no file at")?;
+                for path in tried {
+                    write!(f, "\n  {}", path.display())?;
+                }
+                write!(
+                    f,
+                    "\nan init module stands for its folder, so `./` resolves beside the folder, \
+                     not inside it — use require(\"{suggestion}\") to reach a file inside"
+                )
             }
         }
     }
@@ -143,11 +184,15 @@ impl fmt::Display for ResolveError {
 impl std::error::Error for ResolveError {}
 
 /// Returns the runtime whose builtin namespace `spec` belongs to, if any.
+/// Matched case-insensitively per the require-by-string RFC.
 pub fn builtin_runtime(spec: &str) -> Option<Runtime> {
-    if spec == "@lune" || spec.starts_with("@lune/") {
+    let lower = spec.to_ascii_lowercase();
+    if lower == "@lune" || lower.starts_with("@lune/") {
         Some(Runtime::Lune)
-    } else if spec == "@lute" || spec.starts_with("@lute/") {
+    } else if lower == "@lute" || lower.starts_with("@lute/") {
         Some(Runtime::Lute)
+    } else if lower == "@zune" || lower.starts_with("@zune/") {
+        Some(Runtime::Zune)
     } else {
         None
     }
@@ -189,11 +234,33 @@ pub struct Resolver {
     /// Queried path → its canonical cache key, memoizing the
     /// `fs::canonicalize` syscall behind [`cache_key_path`].
     canonical: RefCell<HashMap<PathBuf, PathBuf>>,
+    /// Optional Rojo project mapping used to resolve `@game/...` requires (and
+    /// `.luaurc`/`.config.luau` aliases whose target begins with `@game`).
+    place: Option<Result<Arc<VirtualDataModel>, ResolveError>>,
 }
 
 impl Resolver {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a resolver backed by a parsed Rojo project for `@game/...`
+    /// resolution.
+    pub fn with_place(place: Arc<VirtualDataModel>) -> Self {
+        Self {
+            place: Some(Ok(place)),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a resolver with an optional (possibly deferred-error) Rojo
+    /// project load result. A load error is only surfaced when a require
+    /// actually touches `@game/...`.
+    pub fn with_place_result(place: Option<Result<Arc<VirtualDataModel>, ResolveError>>) -> Self {
+        Self {
+            place,
+            ..Self::default()
+        }
     }
 
     /// Resolves a require argument relative to the file containing the
@@ -211,8 +278,23 @@ impl Resolver {
         // meaningful from an init module reaching its siblings
         // (`@self/sibling`); anything else is an error rather than a
         // surprising self-cycle. See `resolve_self`.
-        if spec == "@self" || spec.starts_with("@self/") {
+        let spec_lower = spec.to_ascii_lowercase();
+        if spec_lower == "@self" || spec_lower.starts_with("@self/") {
             return resolve_self(requiring_file, spec);
+        }
+
+        if is_game_spec(spec) {
+            if self.place.is_some() {
+                return self.resolve_game(spec, spec);
+            }
+            return match self.resolve_alias(requiring_file, spec) {
+                Err(ResolveError::UnknownAlias { .. }) => {
+                    Err(ResolveError::GameAliasWithoutProject {
+                        spec: spec.to_string(),
+                    })
+                }
+                other => other,
+            };
         }
 
         if spec.starts_with('@') {
@@ -225,9 +307,33 @@ impl Resolver {
             });
         }
 
-        let base = requiring_file.parent().unwrap_or_else(|| Path::new("."));
-        let target = normalize(&base.join(spec));
-        resolve_target(spec, &target)
+        // An init module stands for its folder (Luau's "abstract module paths
+        // and init.luau" RFC, matching Rojo/Roblox), so its relative requires
+        // resolve from the folder's parent; `@self/` reaches inside.
+        let dir = requiring_file.parent().unwrap_or_else(|| Path::new("."));
+        if !is_init_module(requiring_file) {
+            return resolve_target(spec, &normalize(&dir.join(spec)));
+        }
+        let base = dir.parent().unwrap_or(dir);
+        match resolve_target(spec, &normalize(&base.join(spec))) {
+            // Pre-RFC Luau resolved `./` from the init module's own folder.
+            // When that old reading would have found a file, say how to spell
+            // it now instead of leaving a bare candidate list.
+            Err(ResolveError::NotFound { spec, tried }) => {
+                let inner = spec
+                    .strip_prefix("./")
+                    .filter(|rest| resolve_target(&spec, &normalize(&dir.join(rest))).is_ok());
+                match inner {
+                    Some(rest) => Err(ResolveError::InitRelative {
+                        suggestion: format!("@self/{rest}"),
+                        spec,
+                        tried,
+                    }),
+                    None => Err(ResolveError::NotFound { spec, tried }),
+                }
+            }
+            other => other,
+        }
     }
 
     /// Config aliases: walks up from the requiring file's directory; the
@@ -246,9 +352,39 @@ impl Resolver {
         let mut dir = requiring_file.parent();
         while let Some(current) = dir {
             if let Some(value) = self.alias_in(current, alias)? {
+                if is_game_spec(&value) {
+                    let trimmed = value.trim_end_matches('/');
+                    return match rest {
+                        Some(rest) => {
+                            if rest.starts_with('/')
+                                || rest.starts_with('\\')
+                                || Path::new(rest).is_absolute()
+                            {
+                                return Err(ResolveError::UnsupportedSpec {
+                                    spec: spec.to_string(),
+                                });
+                            }
+                            self.resolve_game(spec, &format!("{trimmed}/{rest}"))
+                        }
+                        None => self.resolve_game(spec, trimmed),
+                    };
+                }
                 let base = normalize(&current.join(&value));
                 let target = match rest {
-                    Some(rest) => normalize(&base.join(rest)),
+                    Some(rest) => {
+                        if rest.starts_with('/') || rest.starts_with('\\') {
+                            return Err(ResolveError::UnsupportedSpec {
+                                spec: spec.to_string(),
+                            });
+                        }
+                        let joined = base.join(rest);
+                        if Path::new(rest).is_absolute() {
+                            return Err(ResolveError::UnsupportedSpec {
+                                spec: spec.to_string(),
+                            });
+                        }
+                        normalize(&joined)
+                    }
                     None => base,
                 };
                 return resolve_target(spec, &target);
@@ -291,6 +427,50 @@ impl Resolver {
         }
     }
 
+    /// Resolves a `@game/...` path against the configured Rojo project.
+    fn resolve_game(&self, original_spec: &str, game_spec: &str) -> Result<Resolved, ResolveError> {
+        let dm = match &self.place {
+            None => {
+                return Err(ResolveError::GameAliasWithoutProject {
+                    spec: original_spec.to_string(),
+                });
+            }
+            Some(Err(err)) => return Err(err.clone()),
+            Some(Ok(dm)) => dm,
+        };
+        let segments = parse_game_segments(original_spec, game_spec)?;
+        let Some(node) = dm.node_at(&segments) else {
+            return Err(ResolveError::InvalidGamePath {
+                spec: original_spec.to_string(),
+                reason: format!(
+                    "no instance at `{}` in the Rojo project",
+                    segments.join(".")
+                ),
+            });
+        };
+        if node.class_name != "ModuleScript" {
+            return Err(ResolveError::InvalidGamePath {
+                spec: original_spec.to_string(),
+                reason: format!(
+                    "`{}` is a {}, not a ModuleScript",
+                    segments.join("."),
+                    node.class_name
+                ),
+            });
+        }
+        match &node.source {
+            Some(path) if path.is_file() => Ok(Resolved::File(normalize(path))),
+            Some(path) => Err(ResolveError::NotFound {
+                spec: original_spec.to_string(),
+                tried: vec![normalize(path)],
+            }),
+            None => Err(ResolveError::InvalidGamePath {
+                spec: original_spec.to_string(),
+                reason: format!("`{}` has no backing file on disk", segments.join(".")),
+            }),
+        }
+    }
+
     /// [`cache_key_path`] with the `fs::canonicalize` syscall memoized per
     /// resolver lifetime — graph builds and watch queries otherwise pay it
     /// once per edge.
@@ -306,6 +486,57 @@ impl Resolver {
     }
 }
 
+fn is_game_spec(spec: &str) -> bool {
+    spec.eq_ignore_ascii_case("@game")
+        || (spec.len() >= 6 && spec[..6].eq_ignore_ascii_case("@game/"))
+}
+
+fn parse_game_segments(original_spec: &str, game_spec: &str) -> Result<Vec<String>, ResolveError> {
+    if game_spec.len() <= 6 || !game_spec[..6].eq_ignore_ascii_case("@game/") {
+        return Err(ResolveError::InvalidGamePath {
+            spec: original_spec.to_string(),
+            reason: "`@game` must name a ModuleScript path, e.g. `@game/ReplicatedStorage/Module`"
+                .to_string(),
+        });
+    }
+    let rest = &game_spec[6..];
+    if rest.is_empty() || rest.starts_with('/') || rest.ends_with('/') || rest.contains('\\') {
+        return Err(ResolveError::InvalidGamePath {
+            spec: original_spec.to_string(),
+            reason: format!("malformed `@game` path `{game_spec}`"),
+        });
+    }
+    let mut segments = Vec::new();
+    for part in rest.split('/') {
+        if part.is_empty() {
+            return Err(ResolveError::InvalidGamePath {
+                spec: original_spec.to_string(),
+                reason: format!("malformed `@game` path `{game_spec}`"),
+            });
+        }
+        match part {
+            "." => {}
+            ".." => {
+                if segments.pop().is_none() {
+                    return Err(ResolveError::InvalidGamePath {
+                        spec: original_spec.to_string(),
+                        reason: "path climbs above the DataModel root".to_string(),
+                    });
+                }
+            }
+            seg => segments.push(seg.to_string()),
+        }
+    }
+    if segments.is_empty() {
+        return Err(ResolveError::InvalidGamePath {
+            spec: original_spec.to_string(),
+            reason: "`@game` must name a ModuleScript path, e.g. `@game/ReplicatedStorage/Module`"
+                .to_string(),
+        });
+    }
+    Ok(segments)
+}
+
 /// `@self`: valid only as `@self/<module>` from an init module, resolving the
 /// remainder against the init module's own directory. A bare `@self`, or any
 /// `@self` from a non-init file, is a self-require and errors.
@@ -316,25 +547,47 @@ impl Resolver {
 /// modules a string require can reach, so they are deliberately not recognized
 /// here. See [`INIT_SCRIPT_NAMES`], which is the rojo-side list.
 fn resolve_self(requiring_file: &Path, spec: &str) -> Result<Resolved, ResolveError> {
-    let is_init = requiring_file
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(|stem| stem.eq_ignore_ascii_case("init"))
-        .unwrap_or(false);
-    if !is_init {
+    if !is_init_module(requiring_file) {
         return Err(ResolveError::InvalidSelf {
             spec: spec.to_string(),
         });
     }
-    let Some(rest) = spec.strip_prefix("@self/") else {
+    let rest = if spec.len() > 6 && spec[..6].eq_ignore_ascii_case("@self/") {
+        &spec[6..]
+    } else {
         // Bare `@self` from an init module would require the init file itself.
         return Err(ResolveError::InvalidSelf {
             spec: spec.to_string(),
         });
     };
+    if rest.is_empty()
+        || rest == "."
+        || rest.starts_with('/')
+        || rest.starts_with('\\')
+        || Path::new(rest).is_absolute()
+    {
+        return Err(ResolveError::InvalidSelf {
+            spec: spec.to_string(),
+        });
+    }
     let base = requiring_file.parent().unwrap_or_else(|| Path::new("."));
     let target = normalize(&base.join(rest));
     resolve_target(spec, &target)
+}
+
+/// Whether `path` is an `init.luau`/`init.lua` module, which stands for its
+/// directory. See [`resolve_self`] for why Rojo's `init.server`/`init.client`
+/// forms are excluded.
+fn is_init_module(path: &Path) -> bool {
+    let has_luau_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("luau") || ext.eq_ignore_ascii_case("lua"));
+    has_luau_ext
+        && path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("init"))
 }
 
 /// Reads and parses one `.luaurc`'s alias table, lowercasing alias names for
@@ -345,19 +598,24 @@ fn parse_luaurc_aliases(path: &Path) -> Result<HashMap<String, String>, ResolveE
         path: path.to_path_buf(),
         message: e.to_string(),
     })?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let value: serde_json::Value =
-        serde_json::from_str(&sanitize_luaurc(&text)).map_err(|e| ResolveError::AliasConfig {
+        serde_json::from_str(&sanitize_luaurc(text)).map_err(|e| ResolveError::AliasConfig {
             path: path.to_path_buf(),
             message: e.to_string(),
         })?;
     let mut aliases = HashMap::new();
     if let Some(map) = value.get("aliases").and_then(|aliases| aliases.as_object()) {
         for (name, target) in map {
-            if let Some(target) = target.as_str() {
-                aliases
-                    .entry(name.to_lowercase())
-                    .or_insert_with(|| target.to_string());
-            }
+            let Some(target) = target.as_str() else {
+                return Err(ResolveError::AliasConfig {
+                    path: path.to_path_buf(),
+                    message: format!("alias \"{name}\" must be a string"),
+                });
+            };
+            aliases
+                .entry(name.to_lowercase())
+                .or_insert_with(|| target.to_string());
         }
     }
     Ok(aliases)
@@ -380,25 +638,31 @@ fn cached_config_luau_aliases(path: &Path) -> Result<HashMap<String, String>, Re
     use std::sync::{LazyLock, Mutex};
     use std::time::SystemTime;
 
-    type Cache = HashMap<
-        PathBuf,
-        (
-            Option<SystemTime>,
-            Result<HashMap<String, String>, ResolveError>,
-        ),
-    >;
+    const MAX_CONFIG_CACHE_ENTRIES: usize = 256;
+    type Stamp = (Option<SystemTime>, Option<u64>);
+    type Cache = HashMap<PathBuf, (Stamp, Result<HashMap<String, String>, ResolveError>)>;
     static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
 
     let key = normalize(path);
-    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    let mut cache = CACHE.lock().unwrap();
-    if let Some((cached_mtime, result)) = cache.get(&key) {
-        if *cached_mtime == mtime {
+    let stamp = std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.modified().ok(), Some(m.len())))
+        .unwrap_or((None, None));
+    {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_stamp, result)) = cache.get(&key)
+            && *cached_stamp == stamp
+        {
             return result.clone();
         }
     }
+    // Evaluate outside the global lock so one slow config cannot block other threads.
     let result = eval_config_luau_aliases(path, CONFIG_LUAU_TIMEOUT);
-    cache.insert(key, (mtime, result.clone()));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_CONFIG_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, (stamp, result.clone()));
     result
 }
 
@@ -516,21 +780,21 @@ fn eval_config_luau_aliases(
 /// branches funnel through here so they treat explicit extensions alike, and
 /// neither ever resolves a non-Luau file (`.json`, `.txt`) as a module.
 fn resolve_target(spec: &str, target: &Path) -> Result<Resolved, ResolveError> {
-    if let Some(ext) = target.extension().and_then(|e| e.to_str()) {
-        if ext.eq_ignore_ascii_case("luau") || ext.eq_ignore_ascii_case("lua") {
-            if target.is_file() {
-                return Ok(Resolved::File(normalize(target)));
-            }
-            // An explicit Luau extension names exactly one file, so a miss is
-            // final. Falling through to `candidates` would append *another*
-            // extension and report `mod.luau.luau` / `mod.luau/init.luau` while
-            // omitting the path the user actually typed — the least useful
-            // possible error for the require they are debugging.
-            return Err(ResolveError::NotFound {
-                spec: spec.to_string(),
-                tried: vec![target.to_path_buf()],
-            });
+    if let Some(ext) = target.extension().and_then(|e| e.to_str())
+        && (ext.eq_ignore_ascii_case("luau") || ext.eq_ignore_ascii_case("lua"))
+    {
+        if target.is_file() {
+            return Ok(Resolved::File(normalize(target)));
         }
+        // An explicit Luau extension names exactly one file, so a miss is
+        // final. Falling through to `candidates` would append *another*
+        // extension and report `mod.luau.luau` / `mod.luau/init.luau` while
+        // omitting the path the user actually typed — the least useful
+        // possible error for the require they are debugging.
+        return Err(ResolveError::NotFound {
+            spec: spec.to_string(),
+            tried: vec![target.to_path_buf()],
+        });
     }
     let mut tried = Vec::new();
     for candidate in candidates(target) {
@@ -576,12 +840,12 @@ fn strip_json_comments(text: &str) -> String {
         let width = c.len_utf8();
         if in_string {
             out.push(c);
-            if c == '\\' {
-                if let Some(next) = text[i + width..].chars().next() {
-                    out.push(next);
-                    i += width + next.len_utf8();
-                    continue;
-                }
+            if c == '\\'
+                && let Some(next) = text[i + width..].chars().next()
+            {
+                out.push(next);
+                i += width + next.len_utf8();
+                continue;
             }
             if c == '"' {
                 in_string = false;
@@ -597,10 +861,21 @@ fn strip_json_comments(text: &str) -> String {
             }
         } else if c == '/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
                 i += 1;
             }
-            i = (i + 2).min(bytes.len());
+            if !closed {
+                i = bytes.len();
+            }
         } else {
             out.push(c);
             i += width;
@@ -624,12 +899,12 @@ fn strip_trailing_commas(text: &str) -> String {
         let width = c.len_utf8();
         if in_string {
             out.push(c);
-            if c == '\\' {
-                if let Some(next) = text[i + width..].chars().next() {
-                    out.push(next);
-                    i += width + next.len_utf8();
-                    continue;
-                }
+            if c == '\\'
+                && let Some(next) = text[i + width..].chars().next()
+            {
+                out.push(next);
+                i += width + next.len_utf8();
+                continue;
             }
             if c == '"' {
                 in_string = false;
@@ -724,68 +999,9 @@ pub struct ScannedRequire {
 
 /// [`scan_requires`] with source positions, for callers that turn a require
 /// into a diagnostic (the cloud bundler warns on unresolvable literals) —
-/// resolution itself never needs them. Same lexical scan, same caveats.
+/// backed by the minimal Luau lexer in [`lexer`].
 pub fn scan_requires_spanned(source: &str) -> Vec<ScannedRequire> {
-    let bytes = source.as_bytes();
-    let mut out = Vec::new();
-    let mut search_from = 0;
-    // Match positions strictly increase, so the line of each is counted
-    // incrementally from the previous match rather than from the top.
-    let mut line = 1;
-    let mut counted_upto = 0;
-    while let Some(found) = source[search_from..].find("require") {
-        let start = search_from + found;
-        search_from = start + "require".len();
-
-        if start > 0 {
-            // Decode the preceding *character*, not the preceding byte: a raw
-            // `as char` turns a UTF-8 lead/continuation byte into a Latin-1
-            // letter, so `require` abutting any non-ASCII character looked like
-            // an identifier suffix and its edge was dropped — under-selection,
-            // the wrong direction for watch mode.
-            if let Some(before) = source[..start].chars().next_back() {
-                if before.is_alphanumeric() || before == '_' || before == '.' || before == ':' {
-                    continue;
-                }
-            }
-        }
-
-        let mut i = search_from;
-        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
-            i += 1;
-        }
-        if i < bytes.len() && bytes[i] == b'(' {
-            i += 1;
-            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
-                i += 1;
-            }
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let quote = bytes[i];
-        if quote != b'"' && quote != b'\'' {
-            continue;
-        }
-        i += 1;
-        let literal_start = i;
-        while i < bytes.len() && bytes[i] != quote && bytes[i] != b'\n' {
-            i += 1;
-        }
-        if i < bytes.len() && bytes[i] == quote {
-            line += bytes[counted_upto..start]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count();
-            counted_upto = start;
-            out.push(ScannedRequire {
-                spec: source[literal_start..i].to_string(),
-                line,
-            });
-            search_from = i + 1;
-        }
-    }
-    out
+    lexer::scan_requires_spanned(source)
 }
 
 /// Every file reachable from `entry` through resolvable string requires,
@@ -826,10 +1042,10 @@ where
             continue;
         };
         for spec in scan_requires(&source) {
-            if let Ok(Resolved::File(path)) = resolver.resolve(&file, &spec) {
-                if !seen.contains(&path) {
-                    queue.push(path);
-                }
+            if let Ok(Resolved::File(path)) = resolver.resolve(&file, &spec)
+                && !seen.contains(&path)
+            {
+                queue.push(path);
             }
         }
     }
@@ -929,8 +1145,28 @@ pub fn on_disk_spelling(path: &Path) -> PathBuf {
 /// case-folded. Where the path does not exist, falls back to lexical
 /// normalization — under symlinks such a key is only guaranteed canonical when
 /// the file is present. This is the key [`DependencyGraph`] uses for nodes.
+/// Strips the Windows verbatim drive prefix (`\\?\C:\...` -> `C:\...`) while
+/// leaving UNC verbatim paths (`\\?\UNC\...`) intact so canonical paths match
+/// lexical fallbacks for deleted files.
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\")
+        && rest.len() >= 3
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+        && (rest.as_bytes()[2] == b'\\' || rest.as_bytes()[2] == b'/')
+    {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
 pub fn cache_key_path(path: &Path) -> PathBuf {
     match std::fs::canonicalize(path) {
+        #[cfg(windows)]
+        Ok(real) => normalize(&strip_verbatim_prefix(real)),
+        #[cfg(not(windows))]
         Ok(real) => normalize(&real),
         Err(_) => normalize(path),
     }
@@ -996,10 +1232,24 @@ impl DependencyGraph {
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
     {
+        Self::build_with_place(root, spec_files, None)
+    }
+
+    /// Builds the dependency graph with an optional Rojo project mapping so
+    /// `@game/...` requires (and aliases targeting `@game/...`) are traced.
+    pub fn build_with_place<I, P>(
+        root: &Path,
+        spec_files: I,
+        place: Option<Arc<VirtualDataModel>>,
+    ) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
         // One resolver for the whole build: `.luaurc` parses and
         // `fs::canonicalize` calls are per-edge costs otherwise, and a graph
         // rebuild is on the watch-mode hot path.
-        let resolver = Resolver::new();
+        let resolver = Resolver::with_place_result(place.map(Ok));
         let mut forward: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
         let mut reverse: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
         let mut specs: HashSet<PathBuf> = HashSet::new();
@@ -1211,6 +1461,7 @@ impl VirtualDataModel {
     ) -> Result<Self, ResolveError> {
         // Rojo project files are strict JSON, but tolerate the same comment /
         // trailing-comma leniency `.luaurc` gets — harmless and consistent.
+        let json = json.strip_prefix('\u{feff}').unwrap_or(json);
         let value: serde_json::Value =
             serde_json::from_str(&sanitize_luaurc(json)).map_err(|e| ResolveError::Project {
                 path: error_path.to_path_buf(),
@@ -1347,10 +1598,10 @@ pub fn parse_datamodel_path(path: &str) -> Vec<String> {
         .filter(|part| !part.is_empty())
         .map(str::to_string)
         .collect();
-    if let Some(first) = segments.first() {
-        if first.eq_ignore_ascii_case("game") || first.eq_ignore_ascii_case("DataModel") {
-            segments.remove(0);
-        }
+    if let Some(first) = segments.first()
+        && (first.eq_ignore_ascii_case("game") || first.eq_ignore_ascii_case("DataModel"))
+    {
+        segments.remove(0);
     }
     segments
 }
@@ -1372,12 +1623,21 @@ fn walk_tree(
         return Ok(());
     };
     let explicit_class = obj.get("$className").and_then(serde_json::Value::as_str);
-    let path_val = obj.get("$path").and_then(serde_json::Value::as_str);
+    let path_val = obj.get("$path").and_then(|v| {
+        v.as_str()
+            .or_else(|| v.as_object().and_then(|o| o.get("optional")?.as_str()))
+    });
+    let is_optional_path = obj
+        .get("$path")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|o| o.contains_key("optional"));
     let is_root = segments.is_empty();
 
     if let Some(rel) = path_val {
         let fs = normalize(&project_root.join(rel));
-        if is_project_json(&fs) {
+        if is_optional_path && !fs.exists() {
+            // Optional `$path` entries (Rojo 7.3+) are omitted when absent.
+        } else if is_project_json(&fs) {
             return Err(ResolveError::Project {
                 path: fs,
                 message: "this `$path` names a nested rojo project file, which lest does not \
@@ -1385,9 +1645,9 @@ fn walk_tree(
                           the composed place with rojo first"
                     .to_string(),
             });
-        }
-        if fs.is_dir() {
-            map_directory(&segments, &fs, explicit_class, out);
+        } else if fs.is_dir() {
+            let mut visited = HashSet::new();
+            map_directory(&segments, &fs, explicit_class, &mut visited, 0, out);
         } else if !is_root {
             // A file `$path`, or a `$path` that does not exist on disk: record
             // the mapping so it is still visible either way. A *missing*
@@ -1413,11 +1673,14 @@ fn walk_tree(
             }
         }
     } else if !is_root {
-        // No `$path`: a structural node (a service or an explicit folder). A
-        // service's class equals its name when `$className` is omitted.
-        let class = explicit_class
-            .map(str::to_string)
-            .unwrap_or_else(|| segments.last().cloned().unwrap_or_default());
+        // No `$path`: a structural node (a service at depth 1 or a Folder deeper down).
+        let class = explicit_class.map(str::to_string).unwrap_or_else(|| {
+            if segments.len() == 1 {
+                segments[0].clone()
+            } else {
+                "Folder".to_string()
+            }
+        });
         out.push(DataModelNode {
             path: segments.clone(),
             class_name: class,
@@ -1442,13 +1705,26 @@ fn walk_tree(
 /// `Folder`. Nested directories recurse; sibling `.luau`/`.lua` files become
 /// script modules; everything else (`.rbxm`, `.json`, `.meta.json`, …) is
 /// skipped for module mapping.
+const MAX_PROJECT_DIR_DEPTH: usize = 64;
+
 fn map_directory(
     segments: &[String],
     dir: &Path,
     explicit_class: Option<&str>,
+    visited: &mut HashSet<PathBuf>,
+    depth: usize,
     out: &mut Vec<DataModelNode>,
 ) {
+    if depth >= MAX_PROJECT_DIR_DEPTH {
+        return;
+    }
+    let dir_key = cache_key_path(dir);
+    if !visited.insert(dir_key.clone()) {
+        return;
+    }
+
     let init = init_script_in_dir(dir);
+    let init_key = init.as_deref().map(cache_key_path);
     let (class, source) = match &init {
         Some(init_file) => (
             explicit_class
@@ -1471,26 +1747,28 @@ fn map_directory(
 
     let mut entries: Vec<PathBuf> = match std::fs::read_dir(dir) {
         Ok(read) => read.filter_map(|e| e.ok().map(|e| e.path())).collect(),
-        Err(_) => return,
+        Err(_) => {
+            visited.remove(&dir_key);
+            return;
+        }
     };
-    // Deterministic order so node/`pairs` output is stable across platforms.
     entries.sort();
 
     for entry in entries {
-        if init
+        if init_key
             .as_ref()
-            .is_some_and(|init_file| cache_key_path(&entry) == cache_key_path(init_file))
+            .is_some_and(|key| &cache_key_path(&entry) == key)
         {
-            continue; // The init script is the directory's own module.
+            continue;
         }
         if is_meta_json(&entry) {
-            continue; // `.meta.json` decorates a sibling; not its own instance.
+            continue;
         }
         if entry.is_dir() {
             let name = file_name_string(&entry);
             let mut child = segments.to_vec();
             child.push(name);
-            map_directory(&child, &entry, None, out);
+            map_directory(&child, &entry, None, visited, depth + 1, out);
         } else if is_script_file(&entry) {
             let name = module_name(&entry);
             let mut child = segments.to_vec();
@@ -1501,12 +1779,8 @@ fn map_directory(
                 source: Some(entry),
             });
         }
-        // Any other file kind is not a Luau module: skip it. That includes a
-        // nested `*.project.json` rojo would compose — composing sub-projects
-        // is out of scope, and skipping produces no node rather than a wrong
-        // one (a `$path` aimed *directly* at a sub-project errors instead, in
-        // `walk_tree`).
     }
+    visited.remove(&dir_key);
 }
 
 /// The `init.*` script that promotes `dir` to a module, if present, in
@@ -1601,6 +1875,8 @@ fn file_name_string(path: &Path) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
+
+mod lexer;
 
 #[cfg(test)]
 mod project_tests;

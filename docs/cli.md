@@ -58,7 +58,8 @@ $ lest --changed origin/main
 $ lest --changed HEAD~1
 ```
 
-Needs a git repository and a valid ref; otherwise it's a tool error. When
+Needs a git repository and a valid ref (refs starting with `-` are rejected);
+otherwise it's a tool error. When
 nothing is affected, that's an answer, not a mistake: the run exits 0 with a
 note (and any coverage minimum is explicitly skipped).
 
@@ -69,7 +70,7 @@ than accepted and ignored.
 #### `--backend <BACKEND>`
 
 Force every selected suite onto one backend for this run: `native`, `lune`,
-`lute`, `cloud`, `studio`, or `gargantuan`. A debugging override — see
+`lute`, `zune`, `cloud`, or `studio`. A debugging override — see
 [Backends](backends.md#overriding-a-backend).
 
 #### `--forbid-only`
@@ -101,8 +102,9 @@ $ lest run unit --watch
 Watch mode is graph-driven, not glob-driven. Saving a file invalidates its
 content hash; the inverted require graph then yields exactly the specs whose
 transitive requires touched it, and only those re-run. Watching is debounced,
-hidden files are ignored (except `.luaurc` and `.config.luau`, which affect resolution), and
-`cloud`, `studio`, and `gargantuan` suites are always excluded — the fast loop never waits on a network round-trip or an engine boot.
+hidden files are ignored (except `.luaurc` and `.config.luau`, which affect
+resolution; configured `[place] rojo` project files are watched too), and
+`cloud` and `studio` suites are always excluded — the fast loop never waits on a network round-trip or an engine boot.
 
 At startup and after every pass, a dim banner marks the loop as alive:
 
@@ -168,7 +170,8 @@ so `> lcov.info` captures a clean tracefile.
 
 #### `--min <PCT>`
 
-Fail with exit code 1 when overall coverage is below `PCT`. Implies
+Fail with exit code 1 when overall coverage is below `PCT` (must be a finite
+percentage between `0` and `100`). Implies
 `--coverage`, and overrides `[coverage] min` in config. If nothing reached the
 coverage table — no native suite in the selection, or `[coverage]` globs that
 matched nothing — the gate is a tool error (exit 2), except when `--changed`
@@ -185,7 +188,7 @@ file's directory becomes the project root.
 ## `lest init`
 
 Creates `lest.toml` by asking a few questions, after detecting whatever it can
-infer — a rojo project file, `lune`/`lute` on `PATH`, existing spec files.
+infer — a rojo project file, `lune`/`lute`/`zune` on `PATH`, existing spec files.
 
 ```console
 $ lest init

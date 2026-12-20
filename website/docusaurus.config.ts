@@ -22,6 +22,7 @@ const config: Config = {
   projectName: 'lest',
 
   onBrokenLinks: 'throw',
+  onBrokenAnchors: 'throw',
 
   // The guides are plain markdown, readable on GitHub. 'detect' parses .md as
   // CommonMark rather than MDX, so prose never needs escaping for JSX.

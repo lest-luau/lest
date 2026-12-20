@@ -11,16 +11,19 @@ local function sortedKeys (t: { [any]: any }): { any }
 	for key in pairs(t) do
 		table.insert(keys, key)
 	end
-	table.sort(keys, function (a: any, b: any): boolean
-		local ta, tb = type(a), type(b)
-		if ta ~= tb then
-			return ta < tb
+	table.sort(
+		keys,
+		function (a: any, b: any): boolean
+			local ta, tb = type(a), type(b)
+			if ta ~= tb then
+				return ta < tb
+			end
+			if ta == 'number' then
+				return a < b
+			end
+			return tostring(a) < tostring(b)
 		end
-		if ta == 'number' then
-			return a < b
-		end
-		return tostring(a) < tostring(b)
-	end)
+	)
 	return keys
 end
 
@@ -44,10 +47,19 @@ local function formatValue (value: any, depth: number, seen: { [any]: boolean })
 		return '{}'
 	end
 	seen[value] = true
-	local isArray = #value == #keys
-	local parts = {}
+	local arrayLength = rawlen(value)
+	local isArray = #keys == arrayLength
+	if isArray then
+		for i = 1, arrayLength do
+			if rawget(value, i) == nil then
+				isArray = false
+				break
+			end
+		end
+	end
+	local parts = table.create(#keys)
 	for _, key in keys do
-		local entry = formatValue(value[key], depth + 1, seen)
+		local entry = formatValue(rawget(value, key), depth + 1, seen)
 		if isArray then
 			table.insert(parts, entry)
 		elseif type(key) == 'string' and string.match(key, '^[%a_][%w_]*$') ~= nil then
@@ -112,10 +124,19 @@ local function serializeSnapshot (value: any, seen: { [any]: boolean }): string
 		return '{}'
 	end
 	seen[value] = true
-	local isArray = #value == #keys
-	local parts = {}
+	local arrayLength = rawlen(value)
+	local isArray = #keys == arrayLength
+	if isArray then
+		for i = 1, arrayLength do
+			if rawget(value, i) == nil then
+				isArray = false
+				break
+			end
+		end
+	end
+	local parts = table.create(#keys)
 	for _, key in keys do
-		local entry = serializeSnapshot(value[key], seen)
+		local entry = serializeSnapshot(rawget(value, key), seen)
 		if isArray then
 			table.insert(parts, entry)
 		elseif type(key) == 'string' and string.match(key, '^[%a_][%w_]*$') ~= nil then
@@ -148,17 +169,19 @@ end
 --- structural equality, and the only thing that stops cyclic tables (parent
 --- pointers, graphs) from overflowing the stack. `formatValue` guards cycles the
 --- same way, so a value that prints fine also compares fine.
-local function deepEqual (a: any, b: any, seen: { [any]: { [any]: boolean } }): boolean
+local MAX_EQUAL_DEPTH = 64
+
+local function deepEqual (a: any, b: any, seen: { [any]: { [any]: boolean } }, depth: number): boolean
 	if a == b then
 		return true
 	end
-	-- Jest's `toEqual` treats NaN as equal to NaN; `toBe` keeps plain `==`
-	-- semantics, where it is not. `x ~= x` is the NaN test, mirroring the guard
-	-- in `toBeCloseTo` — both sides must be NaN for the pair to compare equal.
 	if type(a) == 'number' and type(b) == 'number' and a ~= a and b ~= b then
 		return true
 	end
 	if type(a) ~= 'table' or type(b) ~= 'table' then
+		return false
+	end
+	if depth >= MAX_EQUAL_DEPTH then
 		return false
 	end
 
@@ -170,17 +193,15 @@ local function deepEqual (a: any, b: any, seen: { [any]: { [any]: boolean } }): 
 	if pairedWith[b] then
 		return true
 	end
-	-- Never cleared on the way out: a false result unwinds the whole comparison
-	-- immediately, and a true one is only ever re-derived.
 	pairedWith[b] = true
 
 	for key, valueA in pairs(a) do
-		if not deepEqual(valueA, b[key], seen) then
+		if not deepEqual(valueA, rawget(b, key), seen, depth + 1) then
 			return false
 		end
 	end
 	for key in pairs(b) do
-		if a[key] == nil then
+		if rawget(a, key) == nil then
 			return false
 		end
 	end
@@ -188,7 +209,7 @@ local function deepEqual (a: any, b: any, seen: { [any]: { [any]: boolean } }): 
 end
 
 function format.deepEqual (a: any, b: any): boolean
-	return deepEqual(a, b, {})
+	return deepEqual(a, b, {}, 0)
 end
 
 return format

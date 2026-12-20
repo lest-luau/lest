@@ -81,13 +81,13 @@ pub fn write(root: &Path) -> Result<(), ToolError> {
     // there for us.
     if dir.exists() {
         if !dir.is_dir() {
-            return Err(ToolError(format!(
+            return Err(ToolError::new(format!(
                 "{} exists but is not a directory — lest needs to write the framework there",
                 dir.display()
             )));
         }
         if !dir.join(STAMP_FILE).is_file() && !dir.join("init.luau").is_file() {
-            return Err(ToolError(format!(
+            return Err(ToolError::new(format!(
                 "{} already exists and was not written by lest — move it aside, or point \
                  `core` in lest.toml at the framework you want to use",
                 dir.display()
@@ -105,35 +105,59 @@ pub fn write(root: &Path) -> Result<(), ToolError> {
     // rename there is a window where `.lest/core` is absent, and two lest
     // processes racing here can still collide (one loses the rename). Either
     // state heals on the next run — best effort is enough for generated state.
-    let tmp = dir.with_file_name("core.tmp");
-    if tmp.exists() {
-        // Leftover from an earlier interrupted write.
-        std::fs::remove_dir_all(&tmp)
-            .map_err(|e| ToolError(format!("cannot clear {}: {e}", tmp.display())))?;
+    let legacy_tmp = dir.with_file_name("core.tmp");
+    if let Ok(meta) = std::fs::symlink_metadata(&legacy_tmp) {
+        if meta.file_type().is_dir() {
+            let _ = std::fs::remove_dir_all(&legacy_tmp);
+        } else {
+            let _ = std::fs::remove_file(&legacy_tmp);
+        }
+    }
+    static EMBED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = EMBED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.with_file_name(format!("core.tmp-{pid}-{seq}"));
+    let backup = dir.with_file_name(format!("core.bak-{pid}-{seq}"));
+    if let Ok(meta) = std::fs::symlink_metadata(&tmp) {
+        if meta.file_type().is_dir() {
+            let _ = std::fs::remove_dir_all(&tmp);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
     for (name, source) in EMBEDDED {
         let path = tmp.join(name);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| ToolError(format!("cannot create {}: {e}", parent.display())))?;
+                .map_err(|e| ToolError::new(format!("cannot create {}: {e}", parent.display())))?;
         }
         std::fs::write(&path, source)
-            .map_err(|e| ToolError(format!("cannot write {}: {e}", path.display())))?;
+            .map_err(|e| ToolError::new(format!("cannot write {}: {e}", path.display())))?;
     }
     std::fs::write(tmp.join(STAMP_FILE), stamp())
-        .map_err(|e| ToolError(format!("cannot write the stamp in {}: {e}", tmp.display())))?;
+        .map_err(|e| ToolError::new(format!("cannot write the stamp in {}: {e}", tmp.display())))?;
 
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir)
-            .map_err(|e| ToolError(format!("cannot clear {}: {e}", dir.display())))?;
+    let had_existing = std::fs::symlink_metadata(&dir).is_ok();
+    if had_existing {
+        std::fs::rename(&dir, &backup).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp);
+            ToolError::new(format!("cannot move {} aside: {e}", dir.display()))
+        })?;
     }
-    std::fs::rename(&tmp, &dir).map_err(|e| {
-        ToolError(format!(
+    if let Err(e) = std::fs::rename(&tmp, &dir) {
+        if had_existing {
+            let _ = std::fs::rename(&backup, &dir);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(ToolError::new(format!(
             "cannot move {} into place at {}: {e}",
             tmp.display(),
             dir.display()
-        ))
-    })?;
+        )));
+    }
+    if had_existing {
+        let _ = std::fs::remove_dir_all(&backup);
+    }
     Ok(())
 }
 
@@ -180,9 +204,11 @@ mod tests {
         std::fs::write(core_dir(temp.path()).join(STAMP_FILE), "lest 0.0.0 0x0\n").unwrap();
 
         ensure(temp.path()).unwrap();
-        assert!(std::fs::read_to_string(&init)
-            .unwrap()
-            .contains("Lest.describe"));
+        assert!(
+            std::fs::read_to_string(&init)
+                .unwrap()
+                .contains("Lest.describe")
+        );
     }
 
     /// "Every run repairs it" has to mean every module, not just the entry:

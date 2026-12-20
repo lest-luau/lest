@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use super::pretty::{paint, BOLD, DIM, GREEN, RED, YELLOW};
+use super::pretty::{BOLD, DIM, GREEN, RED, YELLOW, paint};
 
 /// Per-file line coverage. Files may be instrumented (with a line-hit map) or
 /// explicitly [`not_instrumented`](FileCoverage::not_instrumented) — the latter
@@ -298,7 +298,7 @@ fn missed_ranges(file: &FileCoverage) -> Option<String> {
     // BTreeMap iteration is already ascending.
     let missed: Vec<u32> = lines
         .iter()
-        .filter(|(_, &hits)| hits == 0)
+        .filter(|&(_, &hits)| hits == 0)
         .map(|(&line, _)| line)
         .collect();
     if missed.is_empty() {

@@ -1,0 +1,6 @@
+[fmt]
+space_after_function_names = "definitions"
+quote_style = "auto-prefer-single"
+
+[lint]
+globals = ["zune"]

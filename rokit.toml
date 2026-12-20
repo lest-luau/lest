@@ -6,5 +6,5 @@
 [tools]
 lune = "lune-org/lune@0.10.5"
 lute = "luau-lang/lute@1.0.0"
-stylua = "JohnnyMorganz/StyLua@2.5.2"
-selene = "Kampfkarren/selene@0.31.0"
+zune = "scythe-technology/zune@0.5.9"
+larvae = "larvae-luau/larvae@0.6.0"

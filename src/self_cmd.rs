@@ -4,9 +4,10 @@
 //! and adds that directory to the user's PATH; `uninstall` reverses both. The
 //! managed location is stable so a future `self update` can swap the binary in
 //! place. PATH edits are always user-scoped — never system-wide, never needing
-//! admin: on Windows through the `HKCU\Environment` value (edited via
-//! PowerShell so the change is broadcast to new shells); on Unix through a
-//! marked `export` line in the usual shell rc files.
+//! admin: on Windows through the `HKCU\Environment\Path` registry value
+//! (via native Win32 Registry APIs with `WM_SETTINGCHANGE` broadcast so new
+//! shells see the change); on Unix through a marked `export` line in the usual
+//! shell rc files.
 
 use std::path::{Path, PathBuf};
 
@@ -28,7 +29,7 @@ fn home_dir() -> Result<PathBuf, ToolError> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| {
-            ToolError(format!(
+            ToolError::new(format!(
                 "cannot locate your home directory (${var} is not set)"
             ))
         })
@@ -37,12 +38,12 @@ fn home_dir() -> Result<PathBuf, ToolError> {
 /// `lest self install`: copy the binary into `~/.lest/bin` and add it to PATH.
 pub fn install() -> Result<(), ToolError> {
     let current = std::env::current_exe()
-        .map_err(|e| ToolError(format!("cannot locate the running lest executable: {e}")))?;
+        .map_err(|e| ToolError::new(format!("cannot locate the running lest executable: {e}")))?;
     let dir = install_dir()?;
     let dest = managed_binary()?;
 
     std::fs::create_dir_all(&dir)
-        .map_err(|e| ToolError(format!("cannot create {}: {e}", dir.display())))?;
+        .map_err(|e| ToolError::new(format!("cannot create {}: {e}", dir.display())))?;
 
     if same_file(&current, &dest) {
         // Phrased so the sentence does not *start* with the brand: `lest` is
@@ -50,9 +51,11 @@ pub fn install() -> Result<(), ToolError> {
         // sentences — the two rules meet by rewording, not by capitalizing.
         println!("Already installed at {}.", dest.display());
     } else {
-        std::fs::copy(&current, &dest).map_err(|e| {
-            ToolError(format!(
-                "cannot copy {} to {}: {e}",
+        let bytes = std::fs::read(&current)
+            .map_err(|e| ToolError::new(format!("cannot read {}: {e}", current.display())))?;
+        crate::fs_util::atomic_write(&dest, &bytes).map_err(|e| {
+            ToolError::new(format!(
+                "cannot install {} to {}: {e}",
                 current.display(),
                 dest.display()
             ))
@@ -88,10 +91,12 @@ pub fn uninstall() -> Result<(), ToolError> {
         println!("Removed {} from PATH.", dir.display());
     }
     if existed {
-        match std::fs::remove_dir_all(&dir) {
+        let bin = managed_binary()?;
+        let _ = std::fs::remove_file(&bin);
+        match std::fs::remove_dir(&dir) {
             Ok(()) => println!("Deleted {}.", dir.display()),
-            // On Windows a running binary can't delete itself; PATH is already
-            // updated, so leave the folder for the user to remove afterwards.
+            // On Windows a running binary can't delete itself, or the user may
+            // have unrelated files in the directory.
             Err(e) => println!(
                 "Left {} in place ({e}) — delete it manually once lest isn't running from there.",
                 dir.display()
@@ -118,7 +123,7 @@ fn make_executable(path: &Path) -> Result<(), ToolError> {
     use std::os::unix::fs::PermissionsExt;
     let mut perms = std::fs::metadata(path)
         .map_err(|e| {
-            ToolError(format!(
+            ToolError::new(format!(
                 "cannot read permissions of {}: {e}",
                 path.display()
             ))
@@ -126,18 +131,16 @@ fn make_executable(path: &Path) -> Result<(), ToolError> {
         .permissions();
     perms.set_mode(perms.mode() | 0o755);
     std::fs::set_permissions(path, perms)
-        .map_err(|e| ToolError(format!("cannot mark {} executable: {e}", path.display())))
+        .map_err(|e| ToolError::new(format!("cannot mark {} executable: {e}", path.display())))
 }
 
 // ---------------------------------------------------------------------------
-// Windows: edit the user's `HKCU\Environment` PATH via PowerShell. The value
-// is read *raw* (`%VAR%` references unexpanded) and written back with its
-// registry kind preserved: `[Environment]::GetEnvironmentVariable` returns the
-// expanded value, and `SetEnvironmentVariable` stores REG_SZ — the round trip
-// would permanently bake every `%VAR%` entry into its expansion of the moment.
-// Raw registry writes do not broadcast WM_SETTINGCHANGE, so the write follows
-// up with a `SetEnvironmentVariable` no-op purely for its broadcast, keeping
-// freshly opened shells aware of the change.
+// Windows: edit the user's `HKCU\Environment\Path` via native Win32 Registry
+// APIs. The value is read *raw* (`%VAR%` references unexpanded) as UTF-16 and
+// written back with its registry kind (`REG_SZ` / `REG_EXPAND_SZ`) preserved,
+// avoiding expansion loss and codepage corruption. Raw registry writes do not
+// notify running processes, so the write broadcasts `WM_SETTINGCHANGE` via
+// `SendMessageTimeoutW` so newly opened shells pick up the change.
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
@@ -193,17 +196,39 @@ fn with_dir_removed(current: &str, dir: &Path) -> Option<String> {
 
 #[cfg(windows)]
 fn split_path(value: &str) -> Vec<String> {
-    value
-        .split(';')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
+    let mut entries = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for ch in value.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(ch);
+            }
+            ';' if !in_quotes => {
+                if !current.is_empty() {
+                    entries.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        entries.push(current);
+    }
+    entries
 }
 
-/// Windows paths are case-insensitive; also tolerate a trailing separator.
+/// Windows paths are case-insensitive; normalize quotes, slashes, and trailing separators.
 #[cfg(windows)]
 fn path_eq(entry: &str, dir: &Path) -> bool {
-    let norm = |s: &str| s.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let norm = |s: &str| {
+        s.trim()
+            .trim_matches('"')
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
     norm(entry) == norm(&dir.to_string_lossy())
 }
 
@@ -221,116 +246,196 @@ enum PathKind {
     Expand,
 }
 
-/// Reads the user PATH. Whatever comes back is written straight back with the
-/// managed directory added or removed, so this is the destructive half of the
-/// operation and the decoding has to be exact — in two ways.
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Reads `HKCU\Environment\Path` directly via Win32 Registry APIs
+/// (`RegOpenKeyExW` / `RegQueryValueExW`), preserving its registry kind
+/// (`REG_SZ` or `REG_EXPAND_SZ`) and keeping `%VAR%` entries unexpanded.
 ///
-/// First, the value is read raw from the registry with
-/// `DoNotExpandEnvironmentNames`, alongside its kind:
-/// `[Environment]::GetEnvironmentVariable` returns the *expanded* value, and
-/// writing that back would silently replace an entry like `%JAVA_HOME%\bin`
-/// with whatever it expanded to today, forever.
-///
-/// Second, Windows PowerShell 5.1 encodes *redirected* stdout in the console's
-/// OEM codepage, not UTF-8, so a PATH holding `C:\Users\Müller\...` decodes to
-/// U+FFFD under `from_utf8_lossy` — and writing that back would permanently
-/// break every unrelated tool on that path. `[Console]::OutputEncoding` is set
-/// to BOM-less UTF-8 to prevent it, and the result is refused outright if a
-/// replacement character survives anyway: a `lest self install` that stops and
-/// explains costs a minute, a corrupted PATH costs an afternoon.
+/// The raw bytes are decoded strictly with `String::from_utf16` rather than
+/// lossy decoding so a non-UTF-16/corrupted value fails loudly instead of being
+/// rewritten with replacement characters; callers pair this with
+/// `windows_set_user_path`, which writes the preserved kind back and broadcasts
+/// `WM_SETTINGCHANGE` via `SendMessageTimeoutW`.
 #[cfg(windows)]
 fn windows_user_path() -> Result<(String, PathKind), ToolError> {
-    // The kind name goes on the first output line, the raw value on the rest.
-    let out = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); \
-             $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment'); \
-             if ($k -ne $null -and @($k.GetValueNames()) -contains 'Path') { \
-                 Write-Output $k.GetValueKind('Path').ToString(); \
-                 Write-Output $k.GetValue('Path', '', \
-                     [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) \
-             } else { Write-Output 'Absent' }",
-        ])
-        .output()
-        .map_err(|e| ToolError(format!("cannot read the user PATH via PowerShell: {e}")))?;
-    if !out.status.success() {
-        return Err(ToolError(format!(
-            "cannot read the user PATH — PowerShell reported: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+
+    let subkey = to_wide_null("Environment");
+    let value_name = to_wide_null("Path");
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok((String::new(), PathKind::Expand));
+    }
+    if status != ERROR_SUCCESS {
+        return Err(ToolError::new(format!(
+            "cannot open HKCU\\Environment (Win32 error {status})"
         )));
     }
-    let decoded = String::from_utf8_lossy(&out.stdout);
-    // A BOM would become the first character of the kind line.
-    let text = decoded.trim_start_matches('\u{feff}');
-    let mut lines = text.lines();
-    let kind = match lines.next().map(str::trim).unwrap_or_default() {
-        "String" => PathKind::Literal,
-        "ExpandString" => PathKind::Expand,
-        "Absent" => return Ok((String::new(), PathKind::Expand)),
-        // A PATH stored as REG_BINARY or REG_MULTI_SZ is not something lest
-        // can round-trip; refusing beats rewriting it into a kind it was not.
+    struct KeyGuard(HKEY);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+    let _guard = KeyGuard(hkey);
+
+    let mut reg_type = 0u32;
+    let mut byte_len = 0u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok((String::new(), PathKind::Expand));
+    }
+    if status != ERROR_SUCCESS {
+        return Err(ToolError::new(format!(
+            "cannot query HKCU\\Environment\\Path (Win32 error {status})"
+        )));
+    }
+    let kind = match reg_type {
+        REG_SZ => PathKind::Literal,
+        REG_EXPAND_SZ => PathKind::Expand,
         other => {
-            return Err(ToolError(format!(
+            return Err(ToolError::new(format!(
                 "cannot update the user PATH — its registry value has the unexpected type \
-                 \"{other}\"; add the install directory to your PATH by hand (Settings → System → \
+                 ({other}); add the install directory to your PATH by hand (Settings → System → \
                  About → Advanced system settings → Environment Variables)"
-            )))
+            )));
         }
     };
-    // The value is everything after the kind line (a PATH cannot meaningfully
-    // contain newlines, but joining preserves one if it somehow does).
-    let value = lines.collect::<Vec<_>>().join("\n");
-    let value = value.trim_end_matches(['\r', '\n']);
-    if value.contains('\u{fffd}') {
-        return Err(ToolError(
-            "cannot read your PATH as text — PowerShell returned bytes lest cannot decode, and \
-             writing them back would corrupt it; add the install directory to your PATH by hand \
-             (Settings → System → About → Advanced system settings → Environment Variables)"
-                .to_string(),
-        ));
+    if byte_len == 0 {
+        return Ok((String::new(), kind));
     }
-    Ok((value.to_string(), kind))
+    let word_len = (byte_len as usize).div_ceil(2);
+    let mut buf = vec![0u16; word_len];
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut byte_len,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(ToolError::new(format!(
+            "cannot read HKCU\\Environment\\Path (Win32 error {status})"
+        )));
+    }
+    let used_words = (byte_len as usize) / 2;
+    let slice = &buf[..used_words.min(buf.len())];
+    let trimmed = match slice.iter().position(|&w| w == 0) {
+        Some(end) => &slice[..end],
+        None => slice,
+    };
+    let text = String::from_utf16(trimmed).map_err(|_| {
+        ToolError::new(
+            "cannot decode your PATH as UTF-16 — add the install directory to your PATH by hand",
+        )
+    })?;
+    Ok((text, kind))
 }
 
 #[cfg(windows)]
 fn windows_set_user_path(value: &str, kind: PathKind) -> Result<(), ToolError> {
-    // Pass the value through an env var so no PATH content is interpolated into
-    // the command string (paths can contain quotes, spaces, `$`, etc.). The
-    // kind is matched against fixed strings on the PowerShell side, so nothing
-    // dynamic reaches the command text there either. `SetValue` writes the raw
-    // registry value but does not broadcast WM_SETTINGCHANGE the way
-    // `SetEnvironmentVariable` does — the trailing delete of a throwaway
-    // variable exists solely for that broadcast (deleting an absent variable
-    // still broadcasts, and changes nothing else).
-    let kind_name = match kind {
-        PathKind::Literal => "String",
-        PathKind::Expand => "ExpandString",
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW,
     };
-    let out = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$kind = if ($env:LEST_PATH_KIND -eq 'ExpandString') \
-                 { [Microsoft.Win32.RegistryValueKind]::ExpandString } \
-                 else { [Microsoft.Win32.RegistryValueKind]::String }; \
-             $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment'); \
-             $k.SetValue('Path', $env:LEST_NEW_PATH, $kind); \
-             $k.Close(); \
-             [Environment]::SetEnvironmentVariable('LEST_PATH_BROADCAST', $null, 'User')",
-        ])
-        .env("LEST_NEW_PATH", value)
-        .env("LEST_PATH_KIND", kind_name)
-        .output()
-        .map_err(|e| ToolError(format!("cannot update the user PATH via PowerShell: {e}")))?;
-    if !out.status.success() {
-        return Err(ToolError(format!(
-            "cannot update the user PATH — PowerShell reported: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    };
+
+    let subkey = to_wide_null("Environment");
+    let value_name = to_wide_null("Path");
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(ToolError::new(format!(
+            "cannot open HKCU\\Environment for writing (Win32 error {status})"
         )));
+    }
+    struct KeyGuard(HKEY);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+    let _guard = KeyGuard(hkey);
+
+    let reg_type = match kind {
+        PathKind::Literal => REG_SZ,
+        PathKind::Expand => REG_EXPAND_SZ,
+    };
+    let wide = to_wide_null(value);
+    let byte_len = u32::try_from(wide.len() * 2)
+        .map_err(|_| ToolError::new("PATH value exceeds Win32 registry size limit"))?;
+    let status = unsafe {
+        RegSetValueExW(
+            hkey,
+            value_name.as_ptr(),
+            0,
+            reg_type,
+            wide.as_ptr().cast::<u8>(),
+            byte_len,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(ToolError::new(format!(
+            "cannot update HKCU\\Environment\\Path (Win32 error {status})"
+        )));
+    }
+    let env_label = to_wide_null("Environment");
+    let mut _result = 0usize;
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            env_label.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            1000,
+            &mut _result,
+        );
     }
     Ok(())
 }
@@ -420,13 +525,13 @@ fn without_marked_lines(content: &str) -> String {
 #[cfg(unix)]
 fn read(path: &Path) -> Result<String, ToolError> {
     std::fs::read_to_string(path)
-        .map_err(|e| ToolError(format!("cannot read {}: {e}", path.display())))
+        .map_err(|e| ToolError::new(format!("cannot read {}: {e}", path.display())))
 }
 
 #[cfg(unix)]
 fn write(path: &Path, content: &str) -> Result<(), ToolError> {
     std::fs::write(path, content)
-        .map_err(|e| ToolError(format!("cannot write {}: {e}", path.display())))
+        .map_err(|e| ToolError::new(format!("cannot write {}: {e}", path.display())))
 }
 
 #[cfg(test)]

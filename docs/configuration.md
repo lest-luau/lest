@@ -53,9 +53,9 @@ parses — but not silently: each one is named in a warning on stderr
 (`Warning: Ignoring unrecognized key in lest.toml: bakcend`), because a typo'd
 key otherwise looks exactly like a working config.
 
-Every key lives in a table. (A bare top-level `backend` is the 0.3
-spelling of `[settings] backend`; it still works in 0.4 with a warning and
-is removed in 0.5 — see [Migrating from 0.3](#migrating-from-03).)
+Every key lives in a table. (The legacy 0.3 top-level `backend`, `[cloud]`,
+`[suites.<name>.cloud]`, and `[settings] rojo` spellings were removed in 0.7 —
+see [Migrating from 0.3](#migrating-from-03).)
 
 ## `[suites.<name>]`
 
@@ -88,7 +88,7 @@ never re-run on save — not running it at all is the consistent reading.
 Where this suite's specs run, overriding the top-level default. See
 [Backends](backends.md).
 
-- **Type:** `"native"` · `"lune"` · `"lute"` · `"cloud"` · `"studio"` · `"gargantuan"`
+- **Type:** `"native"` · `"lune"` · `"lute"` · `"zune"` · `"cloud"` · `"studio"`
 - **Default:** `[settings] backend`
 
 ### `default`
@@ -123,9 +123,9 @@ and place; they are **not** secret.
 
 | Key | Type | Notes |
 | --- | --- | --- |
-| `universe_id` | integer or string | The experience |
-| `place_id` | integer or string | The place |
-| `file` | string | A built `.rbxl`/`.rbxlx`, root-relative |
+| `universe_id` | integer or string | The experience (strictly positive integer or digit string) |
+| `place_id` | integer or string | The place (strictly positive integer or digit string) |
+| `file` | string | A built `.rbxl`/`.rbxlx`, root-relative (must resolve inside the project root) |
 | `rojo` | string | Rojo project file mapping the filesystem into the place |
 
 When `file` is set, every **cloud** run makes sure the place holds exactly
@@ -154,8 +154,10 @@ scripts see, with full static types in your editor. Details worth knowing:
 - If the mapped instance is missing at run time, the test fails with the
   mapped path and a pointer at the likely cause (a stale place) — pair
   `rojo` with `file` and that failure mode disappears.
-- The native/lune/lute backends ignore this key; requires there resolve on
-  disk as always.
+- The `native` backend uses `rojo` to resolve `@game/...` requires (and
+  `.luaurc`/`.config.luau` aliases targeting `@game/...`) onto disk, and
+  `--watch`/`--changed` trace them through the same mapping. The
+  `lune`/`lute`/`zune` backends ignore this key and use their own resolvers.
 
 The API key is deliberately **not** configurable here. It's read from
 `ROBLOX_API_KEY` or `LEST_API_KEY` in the environment, or from a `.env`
@@ -167,7 +169,7 @@ file at the project root. See [Backends → cloud](backends.md#cloud).
 
 The default backend for suites that don't declare one.
 
-- **Type:** `"native"` · `"lune"` · `"lute"` · `"cloud"` · `"studio"` · `"gargantuan"`
+- **Type:** `"native"` · `"lune"` · `"lute"` · `"zune"` · `"cloud"` · `"studio"`
 - **Default:** `"native"`
 
 Precedence for where a suite runs: the `--backend` CLI flag, then the
@@ -177,7 +179,7 @@ suite's own `backend`, then this key.
 
 Per-test budget in milliseconds.
 
-- **Type:** integer
+- **Type:** integer (`>= 1`; `0` is a config error)
 - **Default:** `5000`
 
 How it's enforced depends on the backend: `native` uses the VM's interrupt
@@ -189,7 +191,7 @@ inside the engine.
 
 Native-backend worker threads.
 
-- **Type:** integer
+- **Type:** integer (`0..=256`)
 - **Default:** `0` — one per CPU
 
 ### `core`
@@ -252,7 +254,7 @@ subtree. See [Coverage](coverage.md#glob-syntax).
 
 Fail the run (exit code 1) when overall coverage falls below this percentage.
 
-- **Type:** number
+- **Type:** finite number (`0..=100`)
 - **Default:** unset — no gate
 
 Setting it turns coverage measurement on for every run, just as `--min` implies
@@ -289,16 +291,17 @@ keep the old meaning, replace any pattern component that is a bare `*` with
 | `vendor/*` | `vendor/**` |
 | `src/*/generated.luau` | `src/**/generated.luau` |
 
-Lest warns on startup for each pattern that needs this, naming the rewrite. The
+Lest warned on startup for these patterns in 0.5–0.6; that migration warning
+was removed in 0.7. The
 shipped defaults (`**/*.spec.luau`, `Packages/**`) are unaffected, as is any
 pattern whose `*` sits inside a filename, like `src/*.gen.luau`.
 
 ## Migrating from 0.3
 
-0.4 renamed the place-related keys; the old spellings still work in 0.4
-(each with a warning naming its new home) and are **removed in 0.5**:
+0.4 renamed the place-related keys; the old spellings were **removed in 0.7**
+and are now reported as unrecognized keys:
 
-| 0.3 | 0.4 |
+| 0.3 | 0.4+ |
 | --- | --- |
 | `backend` (top level) | `[settings] backend` |
 | `[cloud] universe_id` | `[place] universe_id` |
@@ -306,5 +309,3 @@ pattern whose `*` sits inside a filename, like `src/*.gen.luau`.
 | `[cloud] place_file` | `[place] file` |
 | `[settings] rojo` | `[place] rojo` |
 | `[suites.<name>.cloud]` | `[suites.<name>.place]` |
-
-When both spellings are present, the new one wins.

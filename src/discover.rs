@@ -1,41 +1,12 @@
 use std::path::{Path, PathBuf};
 
-use globset::{GlobBuilder, GlobSetBuilder};
 use walkdir::{DirEntry, WalkDir};
 
 use crate::error::ToolError;
+use crate::fs_util::{IGNORED_DIRS, build_glob_set};
 
-/// Directories that never contain the user's specs. Dot-directories
-/// (including `.git` and lest's own `.lest`) are skipped wholesale.
-const SKIPPED_DIRS: &[&str] = &[
-    "target",
-    "node_modules",
-    "Packages",
-    "luau_packages",
-    "lune_packages",
-];
-
-/// Finds every file under `root` matching the suite's include globs.
-/// Patterns match the path relative to the project root, with forward
-/// slashes. Results are sorted for deterministic runs.
-///
-/// `literal_separator` makes `*` stop at a directory boundary, so patterns mean
-/// what they look like: `*.spec.luau` is the root's specs, `**/*.spec.luau` is
-/// every spec at any depth. Without it globset lets a single `*` cross `/`, and
-/// a suite scoped to one directory silently swallows the whole project — which
-/// is how a spec needing a runtime backend ends up in a native suite.
 pub fn discover(root: &Path, include: &[String]) -> Result<Vec<PathBuf>, ToolError> {
-    let mut builder = GlobSetBuilder::new();
-    for pattern in include {
-        let glob = GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-            .map_err(|e| ToolError(format!("invalid include glob \"{pattern}\": {e}")))?;
-        builder.add(glob);
-    }
-    let set = builder
-        .build()
-        .map_err(|e| ToolError(format!("invalid include globs: {e}")))?;
+    let set = build_glob_set(include)?;
 
     let mut specs = Vec::new();
     let walker = WalkDir::new(root)
@@ -43,7 +14,16 @@ pub fn discover(root: &Path, include: &[String]) -> Result<Vec<PathBuf>, ToolErr
         .into_iter()
         .filter_entry(keep);
     for entry in walker {
-        let entry = entry.map_err(|e| ToolError(format!("cannot scan {}: {e}", root.display())))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                crate::report::warn_to_stderr(&format!(
+                    "skipping unreadable entry while scanning {}: {err}",
+                    root.display()
+                ));
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -79,7 +59,7 @@ fn keep(entry: &DirEntry) -> bool {
     if name.starts_with('.') {
         return false;
     }
-    !entry.file_type().is_dir() || !SKIPPED_DIRS.contains(&name.as_ref())
+    !entry.file_type().is_dir() || !IGNORED_DIRS.contains(&name.as_ref())
 }
 
 #[cfg(test)]

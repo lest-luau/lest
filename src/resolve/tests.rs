@@ -2,8 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{
-    builtin_runtime, cache_key, cache_key_path, content_hash, eval_config_luau_aliases, hash_bytes,
-    normalize, resolve, DependencyGraph, ResolveError, Resolved, Runtime,
+    DependencyGraph, ResolveError, Resolved, Runtime, builtin_runtime, cache_key, cache_key_path,
+    content_hash, eval_config_luau_aliases, hash_bytes, normalize, resolve,
 };
 
 /// Writes `contents` to `rel` under `dir`, creating parent directories.
@@ -240,12 +240,12 @@ fn scan_requires_finds_literals_only() {
         local a = require('./a')
         local b = require("../b/mod")
         local c = require("@lune/fs")
-        -- require("./commented") still counts; over-matching is safe here
+        -- require("./commented") is skipped by the Luau lexer
         local dynamic = require(somePath)
         local notrequire = xrequire("./nope")
     "#;
     let found = crate::resolve::scan_requires(source);
-    assert_eq!(found, vec!["./a", "../b/mod", "@lune/fs", "./commented"]);
+    assert_eq!(found, vec!["./a", "../b/mod", "@lune/fs"]);
 }
 
 #[test]
@@ -636,6 +636,73 @@ fn self_from_non_init_is_invalid() {
     );
 }
 
+// ── issue #33: init modules resolve relative requires from their parent ──────
+
+#[test]
+fn relative_from_init_resolves_beside_the_folder() {
+    // The Rojo layout from the issue: `pkg/init.luau` is the `pkg` module, so
+    // `./types` is pkg's sibling, not a file inside pkg.
+    let dir = tree(&["pkg/init.luau", "types.luau"]);
+    assert_resolves(dir.path(), "pkg/init.luau", "./types", "types.luau");
+    let dir = tree(&["pkg/init.lua", "types.luau"]);
+    assert_resolves(dir.path(), "pkg/init.lua", "./types", "types.luau");
+}
+
+#[test]
+fn parent_from_init_goes_above_the_folder() {
+    let dir = tree(&["shared.luau", "src/pkg/init.luau"]);
+    assert_resolves(dir.path(), "src/pkg/init.luau", "../shared", "shared.luau");
+}
+
+#[test]
+fn relative_from_init_prefers_sibling_over_inner_file() {
+    let dir = tree(&["pkg/init.luau", "pkg/types.luau", "types.luau"]);
+    assert_resolves(dir.path(), "pkg/init.luau", "./types", "types.luau");
+}
+
+#[test]
+fn relative_from_init_into_own_folder_suggests_self() {
+    let dir = tree(&["pkg/init.luau", "pkg/types.luau"]);
+    match resolve(&dir.path().join("pkg/init.luau"), "./types") {
+        Err(err @ ResolveError::InitRelative { .. }) => {
+            let ResolveError::InitRelative {
+                spec,
+                tried,
+                suggestion,
+            } = &err
+            else {
+                unreachable!()
+            };
+            assert_eq!(spec, "./types");
+            assert_eq!(suggestion, "@self/types");
+            assert_eq!(tried[0], normalize(&dir.path().join("types.luau")));
+            assert!(err.to_string().contains("require(\"@self/types\")"));
+        }
+        other => panic!("expected InitRelative, got {other:?}"),
+    }
+}
+
+#[test]
+fn relative_from_init_missing_everywhere_is_plain_not_found() {
+    let dir = tree(&["pkg/init.luau"]);
+    assert!(matches!(
+        resolve(&dir.path().join("pkg/init.luau"), "./types"),
+        Err(ResolveError::NotFound { .. })
+    ));
+}
+
+#[test]
+fn relative_from_init_server_script_stays_in_folder() {
+    // `init.server.luau` is a Script, not the folder's module — ordinary rules.
+    let dir = tree(&["pkg/init.server.luau", "pkg/inner.luau"]);
+    assert_resolves(
+        dir.path(),
+        "pkg/init.server.luau",
+        "./inner",
+        "pkg/inner.luau",
+    );
+}
+
 // ── audit fix #9: parenthesis-free require form ──────────────────────────────
 
 #[test]
@@ -939,6 +1006,129 @@ fn scan_requires_is_not_confused_by_a_preceding_multibyte_char() {
     // direction for watch mode.
     let found = crate::resolve::scan_requires("local a = \u{2039}require('./a')\n");
     assert_eq!(found, vec!["./a"]);
+}
+
+#[test]
+fn game_alias_resolves_direct_and_luaurc_targets_and_validates_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "src/shared/init.luau", "return { root = true }\n");
+    write(root, "src/shared/Math.luau", "return { add = true }\n");
+    write(root, "src/server/Boot.server.luau", "print('boot')\n");
+    write(
+        root,
+        "src/spec.luau",
+        "return require('@game/ReplicatedStorage/Shared/Math')\n",
+    );
+    write(
+        root,
+        ".luaurc",
+        r#"{ "aliases": { "shared": "@game/ReplicatedStorage/Shared", "shared_slash": "@game/ReplicatedStorage/Shared/" } }"#,
+    );
+    write(
+        root,
+        "default.project.json",
+        r#"{
+            "name": "game-test",
+            "tree": {
+                "ReplicatedStorage": {
+                    "Shared": { "$path": "src/shared" },
+                    "FolderOnly": {}
+                },
+                "ServerScriptService": {
+                    "Boot": { "$path": "src/server/Boot.server.luau" }
+                }
+            }
+        }"#,
+    );
+    let dm = std::sync::Arc::new(
+        super::VirtualDataModel::from_project_file(&root.join("default.project.json")).unwrap(),
+    );
+    let resolver = super::Resolver::with_place(std::sync::Arc::clone(&dm));
+    let from = root.join("src/spec.luau");
+
+    // Direct @game, case-insensitive prefix, init.luau module, dot normalization.
+    let math = normalize(&root.join("src/shared/Math.luau"));
+    assert_eq!(
+        expect_file(resolver.resolve(&from, "@game/ReplicatedStorage/Shared/Math")),
+        math
+    );
+    assert_eq!(
+        expect_file(resolver.resolve(&from, "@GAME/ReplicatedStorage/./Shared/Math")),
+        math
+    );
+    assert_eq!(
+        expect_file(resolver.resolve(&from, "@game/ReplicatedStorage/Shared/Math/../Math")),
+        math
+    );
+    assert_eq!(
+        expect_file(resolver.resolve(&from, "@game/ReplicatedStorage/Shared")),
+        normalize(&root.join("src/shared/init.luau"))
+    );
+
+    // .luaurc aliases targeting @game/...
+    assert_eq!(expect_file(resolver.resolve(&from, "@shared/Math")), math);
+    assert_eq!(
+        expect_file(resolver.resolve(&from, "@shared_slash/Math")),
+        math
+    );
+    assert_eq!(
+        expect_file(resolver.resolve(&from, "@shared")),
+        normalize(&root.join("src/shared/init.luau"))
+    );
+
+    // Error cases.
+    for bad in [
+        "@game",
+        "@game/",
+        "@game/ReplicatedStorage/../../Foo",
+        "@game/ReplicatedStorage//Math",
+        "@game/ReplicatedStorage\\Math",
+        "@game/ReplicatedStorage/Missing",
+        "@game/ReplicatedStorage/FolderOnly",
+        "@game/ServerScriptService/Boot",
+    ] {
+        assert!(
+            matches!(
+                resolver.resolve(&from, bad),
+                Err(ResolveError::InvalidGamePath { .. })
+            ),
+            "expected InvalidGamePath for {bad}, got {:?}",
+            resolver.resolve(&from, bad)
+        );
+    }
+
+    // Without [place] rojo, @game errors clearly.
+    let plain = super::Resolver::new();
+    assert!(matches!(
+        plain.resolve(&from, "@game/ReplicatedStorage/Shared/Math"),
+        Err(ResolveError::GameAliasWithoutProject { .. })
+    ));
+    assert!(matches!(
+        plain.resolve(&from, "@shared/Math"),
+        Err(ResolveError::GameAliasWithoutProject { .. })
+    ));
+
+    // DependencyGraph::build_with_place traces @game edges.
+    let graph = DependencyGraph::build_with_place(root, [from.clone()], Some(dm));
+    let affected = graph.affected_specs([root.join("src/shared/Math.luau")]);
+    assert!(affected.contains(&cache_key_path(&from)));
+}
+
+#[test]
+fn explicit_luaurc_game_alias_works_without_rojo_project() {
+    let dir = tree(&["src/spec.luau", "game_mod/init.luau"]);
+    write(
+        dir.path(),
+        ".luaurc",
+        r#"{ "aliases": { "game": "game_mod" } }"#,
+    );
+    let from = dir.path().join("src/spec.luau");
+    let resolver = super::Resolver::new();
+    assert_eq!(
+        expect_file(resolver.resolve(&from, "@game")),
+        normalize(&dir.path().join("game_mod/init.luau"))
+    );
 }
 
 /// Small helper to build a HashSet literal for assertions.

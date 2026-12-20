@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::report::{CoverageData, FileCoverage};
 use crate::resolve::dependency_closure_all;
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::GlobSet;
 
 use crate::backend::display_rel;
 use crate::backend::native::CoverageMap;
@@ -118,10 +118,10 @@ impl Filter {
                 return false;
             }
         }
-        if let Some(include) = &self.include {
-            if !include.is_match(display) {
-                return false;
-            }
+        if let Some(include) = &self.include
+            && !include.is_match(display)
+        {
+            return false;
         }
         !self.exclude.is_match(display)
     }
@@ -137,17 +137,8 @@ impl Filter {
 /// and let `exclude = ["vendor/*"]` swallow a whole tree — shrinking the
 /// denominator `--min` gates on without ever saying so.
 fn build_globset(patterns: &[String], kind: &str) -> Result<GlobSet, ToolError> {
-    let mut builder = GlobSetBuilder::new();
-    for pattern in patterns {
-        let glob = GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-            .map_err(|e| ToolError(format!("invalid coverage {kind} glob \"{pattern}\": {e}")))?;
-        builder.add(glob);
-    }
-    builder
-        .build()
-        .map_err(|e| ToolError(format!("invalid coverage {kind} globs: {e}")))
+    crate::fs_util::build_glob_set(patterns)
+        .map_err(|e| ToolError::new(format!("invalid coverage {kind} {}", e.message)))
 }
 
 #[cfg(test)]
@@ -483,7 +474,7 @@ mod tests {
             &[],
         )
         .unwrap_err();
-        assert!(err.0.contains("include"), "{}", err.0);
-        assert!(!err.0.contains("exclude"), "{}", err.0);
+        assert!(err.message.contains("include"), "{}", err.message);
+        assert!(!err.message.contains("exclude"), "{}", err.message);
     }
 }

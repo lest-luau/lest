@@ -10,12 +10,12 @@ You'll need [Rust](https://rustup.rs) and [rokit](https://github.com/rojo-rbx/ro
 ```console
 $ git clone https://github.com/lest-luau/lest
 $ cd lest
-$ rokit install          # lune, lute, stylua, and selene, at the pinned versions
+$ rokit install          # lune, lute, zune, and larvae, at the pinned versions
 $ cargo build
 ```
 
-Rust builds the CLI; rokit provides the two runtimes the spawned-runtime suites
-need plus the two Luau linters, `stylua` and `selene`, all pinned in
+Rust builds the CLI; rokit provides the three runtimes the spawned-runtime
+suites need plus `larvae` for Luau formatting and linting, all pinned in
 `rokit.toml`.
 
 ## Repository layout
@@ -28,7 +28,7 @@ lest
 ├── build.rs          walks luau/core, emits the embedded framework
 ├── src/              Rust only
 │   ├── main.rs       CLI surface, orchestration, exit policy
-│   ├── backend/      native · runtime (lune/lute) · cloud/
+│   ├── backend/      native · runtime (lune/lute/zune) · cloud/
 │   ├── resolve/      require resolver, dependency graph, rojo mapping
 │   └── report/       protocol schema, reporters, snapshot format, coverage
 ├── luau/             Luau only — everything lest ships inside the binary
@@ -48,8 +48,8 @@ manifest. Please keep it that way.
 
 ## Lest tests itself
 
-The repository dogfoods its own binary. `lest.toml` defines five suites across
-all four backends, and the framework under test is this working copy — not the
+The repository dogfoods its own binary. `lest.toml` defines seven suites across
+five backends, and the framework under test is this working copy — not the
 copy embedded in the binary — via `[settings] core`.
 
 ```console
@@ -76,17 +76,17 @@ Then, locally:
 $ cargo fmt --all --check
 $ cargo clippy --all-targets --locked -- -D warnings   # must be clean, not merely compiling
 $ cargo test --locked
-$ cargo run --locked -- run core coverage lune-runtime lute-runtime
-$ stylua --check luau tests
-$ selene luau tests
+$ cargo run --locked -- run core coverage snapshot lune-runtime lute-runtime zune-runtime
+$ larvae fmt --check luau tests
+$ larvae lint luau tests
 ```
 
 These are the exact invocations CI runs (see `.github/workflows/ci.yml`), so a
 green local pass is a green CI pass. The Lest run names its suites explicitly
 rather than running a bare `lest`: the engine suite is `default = false` and
 would auto-enable under `$CI`, firing an Open Cloud run per platform — it stays
-a manual `lest run engine`. `stylua --check` reports rather than rewrites; drop
-the `--check` when you want it to reformat in place.
+a manual `lest run engine`. `larvae fmt --check` reports rather than rewrites;
+drop the `--check` when you want it to reformat in place.
 
 ## Conventions
 
@@ -94,8 +94,8 @@ the `--check` when you want it to reformat in place.
 mode. Clippy clean at `--all-targets`.
 
 **Luau.** Tabs, single quotes, a space before the paren in function definitions,
-`--!strict` at the top of every file. The stylua and selene configs are checked
-in; run them rather than matching by eye.
+`--!strict` at the top of every file. The `larvae.toml` config is checked in;
+run `larvae fmt` and `larvae lint` rather than matching by eye.
 
 **Naming.** The embedded-VM backend is called **native**, never "vm". The
 framework module is **`Lest`** (PascalCase) when required. Matchers are
@@ -108,7 +108,7 @@ Jest's `.not.toBe` isn't available.
 must normalize **both** sides before computing a relative path. Mixing a
 normalized path with an unnormalized one diverges right after the Windows drive
 letter, producing a require that climbs to the filesystem root and walks back
-down. That path reads the right file — but Lune and Lute key their module caches
+down. That path reads the right file — but Lune, Lute, and Zune key their module caches
 on it, so a spec reaching the framework by any other spelling loads a *second
 copy*, registers its tests into a registry nobody runs, and the suite reports
 zero tests while failing nothing. A long `../../../..` run in a generated

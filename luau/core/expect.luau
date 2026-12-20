@@ -12,21 +12,35 @@ local format = require('./format')
 local context = require('./context')
 
 local function fail (message: string, expected: string?, received: string?)
-	error({
-		__lestAssertion = true,
-		message = message,
-		expected = expected,
-		received = received,
-	}, 0)
+	error(
+		{
+			__lestAssertion = true,
+			message = message,
+			expected = expected,
+			received = received,
+		},
+		0
+	)
 end
 
 --- Extracts a human-readable message from a caught error, unwrapping lest's
 --- own assertion tables so `toThrow` can match on their message too.
-local function errorMessage (err: any): string
-	if type(err) == 'table' and (err :: any).message ~= nil then
-		return tostring((err :: any).message)
+local function safeToString (value: any): string
+	local ok, text = pcall(tostring, value)
+	if ok and type(text) == 'string' then
+		return text
 	end
-	return tostring(err)
+	return `<{type(value)}>`
+end
+
+local function errorMessage (err: any): string
+	if type(err) == 'table' then
+		local message = rawget(err, 'message')
+		if message ~= nil then
+			return safeToString(message)
+		end
+	end
+	return safeToString(err)
 end
 
 local function expect (value: any): any
@@ -167,11 +181,9 @@ local function expect (value: any): any
 		local comparable = (type(value) == 'number' and type(expected) == 'number')
 			or (type(value) == 'string' and type(expected) == 'string')
 		if not comparable then
-			fail(
-				`expect(...).{op} requires two numbers or two strings, got {format.value(value)} and {format.value(
+			fail(`expect(...).{op} requires two numbers or two strings, got {format.value(value)} and {format.value(
 					expected
-				)}`
-			)
+				)}`)
 		end
 		if not test(value, expected) then
 			fail(
@@ -184,27 +196,43 @@ local function expect (value: any): any
 	end
 
 	function expectation.toBeGreaterThan (expected: any): any
-		return compare('toBeGreaterThan', expected, function (a, b)
-			return a > b
-		end)
+		return compare(
+			'toBeGreaterThan',
+			expected,
+			function (a, b)
+				return a > b
+			end
+		)
 	end
 
 	function expectation.toBeGreaterThanOrEqual (expected: any): any
-		return compare('toBeGreaterThanOrEqual', expected, function (a, b)
-			return a >= b
-		end)
+		return compare(
+			'toBeGreaterThanOrEqual',
+			expected,
+			function (a, b)
+				return a >= b
+			end
+		)
 	end
 
 	function expectation.toBeLessThan (expected: any): any
-		return compare('toBeLessThan', expected, function (a, b)
-			return a < b
-		end)
+		return compare(
+			'toBeLessThan',
+			expected,
+			function (a, b)
+				return a < b
+			end
+		)
 	end
 
 	function expectation.toBeLessThanOrEqual (expected: any): any
-		return compare('toBeLessThanOrEqual', expected, function (a, b)
-			return a <= b
-		end)
+		return compare(
+			'toBeLessThanOrEqual',
+			expected,
+			function (a, b)
+				return a <= b
+			end
+		)
 	end
 
 	--- Floating-point comparison: passes when |value - expected| < 10^-precision / 2.
@@ -227,13 +255,18 @@ local function expect (value: any): any
 				format.value(value)
 			)
 		end
-		local digits = precision or 2
+		local digits = if precision == nil then 2 else precision
+		if type(digits) ~= 'number' or digits ~= digits or digits == math.huge or digits == -math.huge then
+			fail(`expect(...).toBeCloseTo requires a finite number precision, got {format.value(digits)}`)
+		end
 		local tolerance = 10 ^ -digits / 2
 		if math.abs((value :: number) - expected) >= tolerance then
+			local formattedValue = format.value(value)
+			local formattedExpected = format.value(expected)
 			fail(
-				`expected {format.value(value)} to be close to {format.value(expected)} (precision {digits})`,
-				format.value(expected),
-				format.value(value)
+				`expected {formattedValue} to be close to {formattedExpected} (precision {digits})`,
+				formattedExpected,
+				formattedValue
 			)
 		end
 		return expectation
@@ -249,12 +282,14 @@ local function expect (value: any): any
 		if type(pattern) ~= 'string' then
 			fail(`expect(...).toMatch requires a string pattern, got {format.value(pattern)}`)
 		end
-		if string.match(value :: string, pattern) == nil then
-			fail(
-				`expected {format.value(value)} to match pattern {format.value(pattern)}`,
-				format.value(pattern),
-				format.value(value)
-			)
+		local ok, matched = pcall(string.match, value :: string, pattern)
+		if not ok then
+			fail(`expect(...).toMatch received an invalid pattern {format.value(pattern)}: {safeToString(matched)}`)
+		end
+		if matched == nil then
+			local formattedValue = format.value(value)
+			local formattedPattern = format.value(pattern)
+			fail(`expected {formattedValue} to match pattern {formattedPattern}`, formattedPattern, formattedValue)
 		end
 		return expectation
 	end
