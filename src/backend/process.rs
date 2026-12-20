@@ -155,7 +155,7 @@ impl ChildGuard {
             // in its own process group before exec.
             unsafe {
                 cmd.pre_exec(|| {
-                    if unsafe { libc::setpgid(0, 0) } != 0 {
+                    if libc::setpgid(0, 0) != 0 {
                         return Err(io::Error::last_os_error());
                     }
                     Ok(())

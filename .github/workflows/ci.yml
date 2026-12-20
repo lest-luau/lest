@@ -63,7 +63,7 @@ jobs:
       # version used locally. `--no-trust-check` is required in CI: rokit will
       # not run untrusted tools non-interactively.
       - name: Install Rokit
-        uses: CompeyDev/setup-rokit@v0.1.2
+        uses: CompeyDev/setup-rokit@v0.2.2
       - run: rokit install --no-trust-check
 
       - name: larvae fmt
@@ -96,7 +96,7 @@ jobs:
       # lune, lute, and zune (pinned in rokit.toml) back the lune-runtime,
       # lute-runtime, and zune-runtime suites.
       - name: Install Rokit
-        uses: CompeyDev/setup-rokit@v0.1.2
+        uses: CompeyDev/setup-rokit@v0.2.2
       - run: rokit install --no-trust-check
 
       # Suites are named explicitly rather than running a bare `lest`: the
