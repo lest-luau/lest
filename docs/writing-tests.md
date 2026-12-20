@@ -206,7 +206,7 @@ The `native` backend has none — the embedded VM is a bare Luau VM, with no tas
 library and nothing to yield to. Per-test timeouts come from the VM's interrupt
 callback, which is what stops a runaway loop.
 
-Under `lune` and `lute`, specs run inside the real runtime, so its scheduler is
+Under `lune`, `lute`, and `zune`, specs run inside the real runtime, so its scheduler is
 the one driving your test — `task.wait` and friends behave exactly as they do in
 production. Timeouts are enforced by killing the process, since the harness runs
 the whole suite in one.
@@ -229,7 +229,7 @@ needs one, give its suite a backend that has one — see [Backends](backends.md)
 - The test registry is reset before each spec file runs on every backend, so no
   spec ever sees another's tests. How far isolation goes beyond that depends on
   the backend: `native` gives each spec file its own VM and `cloud` its own
-  task, so module state is fresh per file. Under `lune` and `lute` the whole
+  task, so module state is fresh per file. Under `lune`, `lute`, and `zune` the whole
   suite runs in one process over one module cache, so a helper module's state
-  does persist across spec files — see [Backends](backends.md#lune--lute). Don't
+  does persist across spec files — see [Backends](backends.md#lune--lute--zune). Don't
   rely on a shared module resetting itself between specs.

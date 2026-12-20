@@ -15,26 +15,38 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::resolve::{cache_key_path, DependencyGraph};
+use crate::resolve::{DependencyGraph, cache_key_path};
 
 use crate::error::ToolError;
 
 /// The set of changed files since `git_ref`, as canonical cache-key paths.
 pub fn changed_paths(root: &Path, git_ref: &str) -> Result<HashSet<PathBuf>, ToolError> {
+    if git_ref.is_empty() || git_ref.starts_with('-') {
+        return Err(ToolError::new(format!(
+            "invalid `--changed` git ref \"{git_ref}\" — must not be empty or start with '-'"
+        )));
+    }
     let toplevel = git_toplevel(root)?;
-    let tracked = run_git(root, &["diff", "--name-only", git_ref])?;
-    // `git diff` reports *tracked* modifications only, so a brand-new spec file
-    // is invisible to it — and a spec that never ran cannot fail, which is how
-    // `--changed` in CI goes green over the very test the change added.
-    // `ls-files --others` fills that gap; `--exclude-standard` keeps gitignored
-    // build output out, and `--full-name` reports relative to the repo
-    // top-level like `diff` does rather than to the working directory.
-    let untracked = run_git(
+    let _ = run_git(
         root,
-        &["ls-files", "--others", "--exclude-standard", "--full-name"],
+        &["rev-parse", "--verify", "--end-of-options", git_ref],
     )?;
-    let mut changed = parse_changed(&toplevel, &tracked);
-    changed.extend(parse_changed(&toplevel, &untracked));
+    let tracked = run_git_bytes(
+        root,
+        &["diff", "--name-only", "--no-renames", "-z", git_ref, "--"],
+    )?;
+    let untracked = run_git_bytes(
+        root,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--full-name",
+            "-z",
+        ],
+    )?;
+    let mut changed = parse_changed_nul(&toplevel, &tracked);
+    changed.extend(parse_changed_nul(&toplevel, &untracked));
     Ok(changed)
 }
 
@@ -50,8 +62,7 @@ where
     graph.affected_specs(changed)
 }
 
-/// Joins each non-empty diff line to the repo top-level and canonicalizes it.
-/// Pure so the path-identity handling is testable without a live repo.
+#[cfg(test)]
 fn parse_changed(toplevel: &Path, output: &str) -> HashSet<PathBuf> {
     output
         .lines()
@@ -61,46 +72,64 @@ fn parse_changed(toplevel: &Path, output: &str) -> HashSet<PathBuf> {
         .collect()
 }
 
+fn parse_changed_nul(toplevel: &Path, output: &[u8]) -> HashSet<PathBuf> {
+    output
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let rel = std::ffi::OsStr::from_bytes(entry);
+                cache_key_path(&toplevel.join(rel))
+            }
+            #[cfg(not(unix))]
+            {
+                let rel = String::from_utf8_lossy(entry);
+                cache_key_path(&toplevel.join(rel.as_ref()))
+            }
+        })
+        .collect()
+}
+
 fn git_toplevel(root: &Path) -> Result<PathBuf, ToolError> {
     let out = run_git(root, &["rev-parse", "--show-toplevel"])?;
     let line = out.lines().next().unwrap_or("").trim();
     if line.is_empty() {
-        return Err(ToolError(
-            "`--changed` needs a git repository, but git reported no top-level directory"
-                .to_string(),
+        return Err(ToolError::new(
+            "`--changed` needs a git repository, but git reported no top-level directory",
         ));
     }
     Ok(PathBuf::from(line))
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Result<String, ToolError> {
+    let bytes = run_git_bytes(root, args)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn run_git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>, ToolError> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
-        // git's default `core.quotePath` C-quotes any path byte outside ASCII,
-        // so `src/café.luau` comes back as the literal `"src/caf\303\251.luau"`
-        // — quotes, backslashes and all — and joining that produces a path that
-        // exists nowhere. Turned off per-invocation rather than relying on the
-        // user's config, which lest does not own.
         .arg("-c")
         .arg("core.quotePath=false")
         .args(args)
         .output()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                ToolError(
+                ToolError::new(
                     "`--changed` needs git on PATH, but git was not found — install git or drop \
-                     the flag"
-                        .to_string(),
+                     the flag",
                 )
             } else {
-                ToolError(format!("cannot run git: {e}"))
+                ToolError::new(format!("cannot run git: {e}"))
             }
         })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
-        return Err(ToolError(format!(
+        return Err(ToolError::new(format!(
             "`git {}` failed{} — `--changed` needs a git repository with a valid ref",
             args.join(" "),
             if detail.is_empty() {
@@ -110,7 +139,7 @@ fn run_git(root: &Path, args: &[&str]) -> Result<String, ToolError> {
             }
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
 
 #[cfg(test)]

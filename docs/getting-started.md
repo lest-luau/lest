@@ -27,7 +27,7 @@ $ rokit add lest-luau/lest
 ```
 
 Either way, a teammate cloning the project runs one install command and gets
-the same Lest — and `lune`/`lute` for the spawned-runtime backends pin
+the same Lest — and `lune`/`lute`/`zune` for the spawned-runtime backends pin
 alongside it in the same file.
 
 ### From source
@@ -61,7 +61,7 @@ $ lest init
 ```
 
 `lest init` detects what it can before asking anything — whether a rojo project
-file is present, whether `lune` or `lute` are on your `PATH`, whether you
+file is present, whether `lune`, `lute`, or `zune` are on your `PATH`, whether you
 already have spec files — then asks only about what's left: the default backend,
 the main suite's name, whether to add a runtime-scripts suite and an opt-in
 cloud engine suite, the main suite's include glob, whether to add a `lest` alias
@@ -96,7 +96,7 @@ example.spec.luau    a working spec, if you asked for one
 
 `.lest/` is Lest's scratch directory. It holds `core` — the framework itself,
 written out of the binary on demand — plus the generated harness scripts the
-Lune and Lute backends run. It is entirely reproducible: delete it and the next
+Lune, Lute, and Zune backends run. It is entirely reproducible: delete it and the next
 `lest` run puts it back. Don't commit it, and don't edit anything in it.
 
 ## Write a spec
@@ -131,8 +131,8 @@ Three things to notice:
   `require('../.lest/core')`, adjusted for where the spec sits.
 - **The destructuring line** (`local describe, it, expect = ...`) is
   deliberate. Lest has no ambient globals: your specs require real `.luau`
-  files, so Luau-LSP infers types from the implementation and selene needs no
-  configuration beyond `std = "luau"`.
+  files, so Luau-LSP infers types from the implementation and linters need no
+  ambient-global configuration.
 - **`return nil`** at the end. Spec files are modules, and Luau modules return
   a value. Lest collects tests through registration, not through what the file
   returns.
@@ -159,5 +159,5 @@ The full surface is in the [CLI reference](cli.md).
 
 - [Writing tests](writing-tests.md) — lifecycle hooks, nesting, skipping
 - [Matchers](matchers.md) — the full assertion vocabulary
-- [Backends](backends.md) — testing Lune, Lute, and real engine code
+- [Backends](backends.md) — testing Lune, Lute, Zune, and real engine code
 - [Configuration](configuration.md) — every `lest.toml` key

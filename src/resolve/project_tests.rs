@@ -5,8 +5,8 @@ use std::fs;
 use std::path::Path;
 
 use super::{
-    cache_key_path, parse_datamodel_path, resolve, DataModelNode, ResolveError, Resolved,
-    VirtualDataModel,
+    DataModelNode, ResolveError, Resolved, VirtualDataModel, cache_key_path, parse_datamodel_path,
+    resolve,
 };
 
 /// Writes `contents` to `rel` under `dir`, creating parent directories.
@@ -174,12 +174,14 @@ fn ignores_non_script_files() {
     let dir = fixture();
     let m = model(dir.path());
     // `src/common/data.json` must not become an instance.
-    assert!(m
-        .node_at(&["ReplicatedStorage", "Common", "data"])
-        .is_none());
-    assert!(m
-        .datamodel_path(&dir.path().join("src/common/data.json"))
-        .is_none());
+    assert!(
+        m.node_at(&["ReplicatedStorage", "Common", "data"])
+            .is_none()
+    );
+    assert!(
+        m.datamodel_path(&dir.path().join("src/common/data.json"))
+            .is_none()
+    );
 }
 
 #[test]
@@ -197,12 +199,16 @@ fn pairs_enumerates_every_backed_mapping() {
     }
     // The known modules and folders are all present (Common, Util, Net, Http,
     // Server folder, Main, Config).
-    assert!(pairs
-        .iter()
-        .any(|(dm, _)| dm == &["ReplicatedStorage", "Common", "Net", "Http"]));
-    assert!(pairs
-        .iter()
-        .any(|(dm, _)| dm == &["ServerScriptService", "Server", "Config"]));
+    assert!(
+        pairs
+            .iter()
+            .any(|(dm, _)| dm == &["ReplicatedStorage", "Common", "Net", "Http"])
+    );
+    assert!(
+        pairs
+            .iter()
+            .any(|(dm, _)| dm == &["ServerScriptService", "Server", "Config"])
+    );
 }
 
 #[test]
@@ -400,13 +406,15 @@ fn init_server_script_promotes_directory_to_a_script() {
         &dir.path().join("src/boot/init.server.luau")
     ));
     // The init script *is* the directory; it never appears as a child.
-    assert!(m
-        .node_at(&["ServerScriptService", "Boot", "init.server"])
-        .is_none());
+    assert!(
+        m.node_at(&["ServerScriptService", "Boot", "init.server"])
+            .is_none()
+    );
     // Its siblings still become children.
-    assert!(m
-        .node_at(&["ServerScriptService", "Boot", "Helper"])
-        .is_some());
+    assert!(
+        m.node_at(&["ServerScriptService", "Boot", "Helper"])
+            .is_some()
+    );
 }
 
 #[test]
@@ -423,9 +431,10 @@ fn meta_json_sidecars_are_not_instances() {
     assert!(m.node_at(&["StarterGui", "UI", "Panel"]).is_some());
     // The sidecar decorates `Panel`; it is not its own instance.
     assert!(m.node_at(&["StarterGui", "UI", "Panel.meta"]).is_none());
-    assert!(m
-        .datamodel_path(&dir.path().join("src/ui/Panel.meta.json"))
-        .is_none());
+    assert!(
+        m.datamodel_path(&dir.path().join("src/ui/Panel.meta.json"))
+            .is_none()
+    );
 }
 
 #[test]

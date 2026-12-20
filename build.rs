@@ -72,6 +72,7 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
     for entry in entries {
         let path = entry.expect("directory entry").path();
         if path.is_dir() {
+            println!("cargo:rerun-if-changed={}", path.display());
             collect(root, &path, out);
             continue;
         }
@@ -98,7 +99,7 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 fn hash(state: &mut u64, bytes: &[u8]) {
     for &byte in bytes {
-        *state ^= byte as u64;
+        *state ^= u64::from(byte);
         *state = state.wrapping_mul(FNV_PRIME);
     }
     // Length-delimit each chunk so ("ab", "c") and ("a", "bc") differ.

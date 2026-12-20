@@ -53,9 +53,9 @@ parses — but not silently: each one is named in a warning on stderr
 (`Warning: Ignoring unrecognized key in lest.toml: bakcend`), because a typo'd
 key otherwise looks exactly like a working config.
 
-Every key lives in a table. (A bare top-level `backend` is the 0.3
-spelling of `[settings] backend`; it still works in 0.4 with a warning and
-is removed in 0.5 — see [Migrating from 0.3](#migrating-from-03).)
+Every key lives in a table. (The legacy 0.3 top-level `backend`, `[cloud]`,
+`[suites.<name>.cloud]`, and `[settings] rojo` spellings were removed in 0.7 —
+see [Migrating from 0.3](#migrating-from-03).)
 
 ## `[suites.<name>]`
 
@@ -88,7 +88,7 @@ never re-run on save — not running it at all is the consistent reading.
 Where this suite's specs run, overriding the top-level default. See
 [Backends](backends.md).
 
-- **Type:** `"native"` · `"lune"` · `"lute"` · `"cloud"` · `"studio"` · `"gargantuan"`
+- **Type:** `"native"` · `"lune"` · `"lute"` · `"zune"` · `"cloud"` · `"studio"` · `"gargantuan"`
 - **Default:** `[settings] backend`
 
 ### `default`
@@ -154,7 +154,7 @@ scripts see, with full static types in your editor. Details worth knowing:
 - If the mapped instance is missing at run time, the test fails with the
   mapped path and a pointer at the likely cause (a stale place) — pair
   `rojo` with `file` and that failure mode disappears.
-- The native/lune/lute backends ignore this key; requires there resolve on
+- The native/lune/lute/zune backends ignore this key; requires there resolve on
   disk as always.
 
 The API key is deliberately **not** configurable here. It's read from
@@ -167,7 +167,7 @@ file at the project root. See [Backends → cloud](backends.md#cloud).
 
 The default backend for suites that don't declare one.
 
-- **Type:** `"native"` · `"lune"` · `"lute"` · `"cloud"` · `"studio"` · `"gargantuan"`
+- **Type:** `"native"` · `"lune"` · `"lute"` · `"zune"` · `"cloud"` · `"studio"` · `"gargantuan"`
 - **Default:** `"native"`
 
 Precedence for where a suite runs: the `--backend` CLI flag, then the
@@ -295,10 +295,10 @@ pattern whose `*` sits inside a filename, like `src/*.gen.luau`.
 
 ## Migrating from 0.3
 
-0.4 renamed the place-related keys; the old spellings still work in 0.4
-(each with a warning naming its new home) and are **removed in 0.5**:
+0.4 renamed the place-related keys; the old spellings were **removed in 0.7**
+and are now reported as unrecognized keys:
 
-| 0.3 | 0.4 |
+| 0.3 | 0.4+ |
 | --- | --- |
 | `backend` (top level) | `[settings] backend` |
 | `[cloud] universe_id` | `[place] universe_id` |
@@ -306,5 +306,3 @@ pattern whose `*` sits inside a filename, like `src/*.gen.luau`.
 | `[cloud] place_file` | `[place] file` |
 | `[settings] rojo` | `[place] rojo` |
 | `[suites.<name>.cloud]` | `[suites.<name>.place]` |
-
-When both spellings are present, the new one wins.

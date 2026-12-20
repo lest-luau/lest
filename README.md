@@ -14,8 +14,9 @@
 
 Lest is a testing toolchain for Luau: a single binary that carries the test
 framework inside it. You write `describe` / `it` / `expect` once, and the same
-suites run as pure logic, as [Lune](https://lune-org.github.io/docs) or
-[Lute](https://github.com/luau-lang/lute) scripts, or against real Roblox engine
+suites run as pure logic, as [Lune](https://lune-org.github.io/docs),
+[Lute](https://github.com/luau-lang/lute), or [Zune](https://zune.sh) scripts,
+or against real Roblox engine
 APIs in an actual place. One command, one test API, any environment.
 
 ```luau
@@ -68,7 +69,7 @@ always the same version and can never disagree about the protocol between them.
 embedded VM. A real config for a real project is two lines.
 
 - **Four environments, one report.** Pure logic runs on an embedded Luau VM;
-`@lune/*` and `@lute/*` scripts run in the actual runtimes; engine code runs in
+`@lune/*`, `@lute/*`, and `@zune/*` scripts run in the actual runtimes; engine code runs in
 a real Roblox place through Open Cloud. Results merge into a single report.
 
 - **No engine emulation. Ever.** Nothing here mocks Instances or fakes a
@@ -112,7 +113,7 @@ Then, in your project:
 $ lest init
 ```
 
-`lest init` detects what it can (a rojo project file, `lune`/`lute` on `PATH`,
+`lest init` detects what it can (a rojo project file, `lune`/`lute`/`zune` on `PATH`,
 existing spec files) and asks only about what it can't infer. It writes a
 commented `lest.toml`, an example spec, and — if you accept — a `.luaurc` alias
 so specs can `require('@lest')` from anywhere. Pass `--yes` to take every
@@ -140,6 +141,7 @@ neither knows nor cares where a test ran.
 | `native` | An embedded Luau VM inside the CLI | Pure logic. The default, and the fast one | ✅ | ✅ |
 | `lune` | A spawned `lune run` process | Scripts using `@lune/*` | — | ✅ |
 | `lute` | A spawned `lute run` process | Scripts using `@lute/*`, code transforms, tooling | — | ✅ |
+| `zune` | A spawned `zune run` process | Scripts using `@zune/*` | — | ✅ |
 | `cloud` | A real Roblox place via Open Cloud | Instances, services, the DataModel — in CI | — | — |
 | `studio` | A launched Roblox Studio | The same engine code, locally, zero clicks | — | — |
 | `gargantuan` | A spawned headless [Gargantuan](https://github.com/teamfireworks/gargantuan) engine | Gargantuan engine code (experimental) | — | — |
@@ -167,7 +169,7 @@ More: **[Backends](docs/backends.md)**.
 | [Getting started](docs/getting-started.md) | Install, scaffold, and run your first suite |
 | [Writing tests](docs/writing-tests.md) | `describe`, `it`, lifecycle hooks, skipping |
 | [Matchers](docs/matchers.md) | Every matcher, with semantics and failure output |
-| [Backends](docs/backends.md) | Native, Lune, Lute, and Open Cloud |
+| [Backends](docs/backends.md) | Native, Lune, Lute, Zune, and Open Cloud |
 | [Studio](docs/studio.md) | Engine suites in a launched Roblox Studio |
 | [Configuration](docs/configuration.md) | Every `lest.toml` key |
 | [CLI reference](docs/cli.md) | Every command and flag, including watch mode |

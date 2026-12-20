@@ -17,17 +17,19 @@
 //! snapshot storage keys off the right `.snap` file — the same per-spec
 //! attribution the native backend gets for free.
 
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
-use crate::report::{check_protocol_version, Event, Failure};
+use super::process::{
+    ChildGuard, join_readers, snapshot_stderr_tail, spawn_stderr_reader, spawn_stdout_reader,
+};
+
+use crate::report::{Event, Failure, check_protocol_version};
 use crate::resolve::Runtime;
 
-use crate::backend::{display_rel, require_string, EventSink, SuitePlan};
+use crate::backend::{EventSink, SuitePlan, display_rel, require_string};
 use crate::error::ToolError;
 
 // `pub(crate)`: the studio backend frames its output file with the same
@@ -59,6 +61,10 @@ fn install_hint(runtime: Runtime) -> &'static str {
             "install it with lpm (`lpm tool add luau-lang/lute`, then `lpm i`), \
              rokit (`rokit add luau-lang/lute`), or from \
              https://github.com/luau-lang/lute/releases"
+        }
+        Runtime::Zune => {
+            "install it from https://github.com/Scythe-Technology/zune/releases or via \
+             rokit (`rokit add Scythe-Technology/zune`)"
         }
     }
 }
@@ -179,106 +185,57 @@ pub fn run(runtime: Runtime, plan: &SuitePlan, on_event: &mut EventSink) -> Resu
     let harness = write_harness(runtime, plan)?;
     let command = runtime.to_string();
 
-    let mut child = Command::new(&command)
-        .arg("run")
+    let mut cmd = Command::new(&command);
+    cmd.arg("run")
         .arg(&harness)
         .current_dir(&plan.root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                ToolError(format!(
-                    "cannot find `{command}` on PATH — {}",
-                    install_hint(runtime)
-                ))
-            } else {
-                ToolError(format!("cannot start {command}: {e}"))
-            }
-        })?;
-
-    let stdout = child.stdout.take().expect("stdout was piped");
-    let (tx, rx) = mpsc::channel::<std::io::Result<String>>();
-    let reader = std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            if tx.send(line).is_err() {
-                break;
-            }
+        .stderr(Stdio::piped());
+    let mut child = ChildGuard::spawn(&mut cmd).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ToolError::new(format!(
+                "cannot find `{command}` on PATH — {}",
+                install_hint(runtime)
+            ))
+        } else {
+            ToolError::new(format!("cannot start {command}: {e}"))
         }
-    });
+    })?;
 
-    // stderr is piped only so its tail can be inspected when the process dies
-    // before speaking the protocol — every line still streams to our stderr
-    // the moment it arrives, so runtime and test diagnostics reach the
-    // terminal as they did when it was inherited. The motivating case: a
-    // rokit shim whose tool is missing from the project manifest exits
-    // nonzero with one clear stderr line, which used to scroll past while
-    // lest reported only a bare exit code.
-    let stderr = child.stderr.take().expect("stderr was piped");
-    let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let stderr_reader = {
-        let tail = Arc::clone(&stderr_tail);
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
-                eprintln!("{line}");
-                let mut tail = tail.lock().unwrap();
-                if tail.len() >= STDERR_TAIL_LINES {
-                    tail.remove(0);
-                }
-                tail.push(line);
-            }
-        })
-    };
+    let stdout = child.take_stdout().expect("stdout was piped");
+    let (rx, reader) = spawn_stdout_reader(stdout);
+    let stderr = child.take_stderr().expect("stderr was piped");
+    let (stderr_tail, stderr_reader) = spawn_stderr_reader(stderr, STDERR_TAIL_LINES);
 
-    // The whole suite runs in one process, so the per-test budget is scaled
-    // into a per-process budget; a stuck runtime can only be timed out by
-    // killing it.
-    // Saturating, not panicking: `timeout_ms` comes from user config, and
-    // `Duration`'s `Mul`/`Add` panic on overflow. A panic here would exit 101
-    // and bypass the exit-code policy entirely, so an absurd budget clamps to
-    // "effectively never" instead.
+    let spec_count = u32::try_from(plan.specs.len().max(1)).unwrap_or(u32::MAX);
     let budget = plan
         .timeout
-        .saturating_mul(plan.specs.len().max(1) as u32)
+        .saturating_mul(spec_count)
         .saturating_add(Duration::from_secs(10));
     let deadline = Instant::now()
         .checked_add(budget)
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400));
 
-    // The spec file the harness is currently emitting events for, as an index
-    // into `plan.specs`, set by each `@@LEST_SPEC@@<index>` boundary marker.
     let mut current_spec: Option<usize> = None;
-    // A run that produced spec files but never a single test outcome means the
-    // harness broke before running anything — a false green we refuse.
     let mut outcomes = 0usize;
 
-    type Readers = (std::thread::JoinHandle<()>, std::thread::JoinHandle<()>);
-    let abort = |mut child: Child,
-                 rx: mpsc::Receiver<std::io::Result<String>>,
-                 readers: Readers,
+    let abort = |mut child: ChildGuard,
+                 rx: std::sync::mpsc::Receiver<std::io::Result<String>>,
+                 readers: (std::thread::JoinHandle<()>, std::thread::JoinHandle<()>),
                  err: ToolError| {
-        let _ = child.kill();
-        let _ = child.wait();
+        child.terminate();
         drop(rx);
-        let _ = readers.0.join();
-        let _ = readers.1.join();
+        join_readers(readers);
         err
     };
 
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            // Something under test hung. Returning a ToolError here would
-            // additionally make the CLI discard every outcome this suite
-            // already streamed, so the expiry is reported as a synthetic
-            // test failure instead (see `report_budget_timeout`).
-            let _ = child.kill();
-            let _ = child.wait();
+            child.terminate();
             drop(rx);
-            let _ = reader.join();
-            let _ = stderr_reader.join();
+            join_readers((reader, stderr_reader));
 
             report_budget_timeout(plan, &command, budget, current_spec, on_event);
             return Ok(());
@@ -305,7 +262,7 @@ pub fn run(runtime: Runtime, plan: &SuitePlan, on_event: &mut EventSink) -> Resu
                                 child,
                                 rx,
                                 (reader, stderr_reader),
-                                ToolError(format!(
+                                ToolError::new(format!(
                                     "{command} suite \"{}\" sent the spec-boundary marker \
                                      \"{raw}\", which is not a 1-based index into its {} spec \
                                      file(s) — the harness and the CLI disagree about the spec \
@@ -329,7 +286,7 @@ pub fn run(runtime: Runtime, plan: &SuitePlan, on_event: &mut EventSink) -> Resu
                                 child,
                                 rx,
                                 (reader, stderr_reader),
-                                ToolError(format!(
+                                ToolError::new(format!(
                                     "undecodable protocol line from {command} while running \
                                      suite \"{}\": {err}",
                                     plan.name
@@ -340,17 +297,16 @@ pub fn run(runtime: Runtime, plan: &SuitePlan, on_event: &mut EventSink) -> Resu
                     if let Event::RunStart {
                         protocol_version, ..
                     } = event
+                        && let Err(mismatch) = check_protocol_version(protocol_version)
                     {
-                        if let Err(mismatch) = check_protocol_version(protocol_version) {
-                            return Err(abort(
-                                child,
-                                rx,
-                                (reader, stderr_reader),
-                                ToolError(format!(
-                                    "framework/CLI protocol mismatch from {command}: {mismatch}"
-                                )),
-                            ));
-                        }
+                        return Err(abort(
+                            child,
+                            rx,
+                            (reader, stderr_reader),
+                            ToolError::new(format!(
+                                "framework/CLI protocol mismatch from {command}: {mismatch}"
+                            )),
+                        ));
                     }
                     if matches!(
                         event,
@@ -372,7 +328,7 @@ pub fn run(runtime: Runtime, plan: &SuitePlan, on_event: &mut EventSink) -> Resu
                     child,
                     rx,
                     (reader, stderr_reader),
-                    ToolError(format!("cannot read {command} output: {err}")),
+                    ToolError::new(format!("cannot read {command} output: {err}")),
                 ));
             }
             // recv_timeout returned early; the loop re-checks the deadline.
@@ -391,32 +347,26 @@ pub fn run(runtime: Runtime, plan: &SuitePlan, on_event: &mut EventSink) -> Resu
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.terminate();
                 let _ = stderr_reader.join();
                 report_budget_timeout(plan, &command, budget, current_spec, on_event);
                 return Ok(());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(e) => return Err(ToolError(format!("cannot wait for {command}: {e}"))),
+            Err(e) => {
+                child.terminate();
+                let _ = stderr_reader.join();
+                return Err(ToolError::new(format!("cannot wait for {command}: {e}")));
+            }
         }
     };
-    // Joined only after the child exited: its stderr is at EOF, so this never
-    // blocks — joining before the wait loop could deadlock on a hung child
-    // still holding the pipe.
     let _ = stderr_reader.join();
     if !status.success() {
         let mut message = format!(
             "{command} exited with {status} while running suite \"{}\"",
             plan.name
         );
-        // A rokit shim resolves its tool per project manifest, so a `lune` on
-        // PATH can still fail to *be* lune here — and the bare exit code
-        // reads as the runtime crashing. The shim says what happened in one
-        // stderr line; the retained tail is what lets it be named.
-        if stderr_tail
-            .lock()
-            .unwrap()
+        if snapshot_stderr_tail(&stderr_tail)
             .iter()
             .any(|line| line.contains("Failed to find tool"))
         {
@@ -426,13 +376,13 @@ pub fn run(runtime: Runtime, plan: &SuitePlan, on_event: &mut EventSink) -> Resu
                 install_hint(runtime)
             );
         }
-        return Err(ToolError(message));
+        return Err(ToolError::new(message));
     }
     // A name filter legitimately produces zero outcomes, so it disarms this
     // guard — the CLI reports the no-match case itself, with a message that
     // names the real cause instead of blaming the harness.
     if !plan.specs.is_empty() && outcomes == 0 && plan.name_filter.is_none() {
-        return Err(ToolError(format!(
+        return Err(ToolError::new(format!(
             "{command} suite \"{}\" ran {} spec file(s) but produced no test outcomes — the \
              harness likely failed to load lest/core or the specs",
             plan.name,
@@ -447,7 +397,7 @@ fn write_harness(runtime: Runtime, plan: &SuitePlan) -> Result<PathBuf, ToolErro
     // Ignoring `.lest/` is the project's `.gitignore` to decide — `lest init`
     // offers it — so nothing is written here but the harness itself.
     std::fs::create_dir_all(&dir)
-        .map_err(|e| ToolError(format!("cannot create {}: {e}", dir.display())))?;
+        .map_err(|e| ToolError::new(format!("cannot create {}: {e}", dir.display())))?;
 
     // Both sides are normalized before the paths are compared. `core_entry`
     // arrives normalized (and case-folded on Windows) while `plan.root` does
@@ -462,7 +412,7 @@ fn write_harness(runtime: Runtime, plan: &SuitePlan) -> Result<PathBuf, ToolErro
     let dir_key = crate::resolve::normalize(&dir);
     let rel_require = |target: &std::path::Path| -> Result<String, ToolError> {
         require_string(&dir_key, &crate::resolve::normalize(target)).ok_or_else(|| {
-            ToolError(format!(
+            ToolError::new(format!(
                 "cannot express {} relative to {} for a {runtime} require (different drives?)",
                 target.display(),
                 dir.display()
@@ -508,7 +458,7 @@ fn write_harness(runtime: Runtime, plan: &SuitePlan) -> Result<PathBuf, ToolErro
 
     let path = dir.join(harness_file_name(&plan.name));
     std::fs::write(&path, harness)
-        .map_err(|e| ToolError(format!("cannot write {}: {e}", path.display())))?;
+        .map_err(|e| ToolError::new(format!("cannot write {}: {e}", path.display())))?;
     Ok(path)
 }
 
@@ -577,11 +527,11 @@ fn substitute(template: &str, bindings: &[(&str, String)]) -> Result<String, Too
     let missing: Vec<&str> = bindings
         .iter()
         .zip(&applied)
-        .filter(|(_, &done)| !done)
+        .filter(|&(_, &done)| !done)
         .map(|((marker, _), _)| *marker)
         .collect();
     if !missing.is_empty() {
-        return Err(ToolError(format!(
+        return Err(ToolError::new(format!(
             "the harness template is missing the marker comment(s) {} — every `-- __LEST_*__` \
              line in luau/runtime/harness.luau must survive editing",
             missing.join(", ")
@@ -590,16 +540,25 @@ fn substitute(template: &str, bindings: &[(&str, String)]) -> Result<String, Too
     Ok(out)
 }
 
-/// Escapes a string for a single-quoted Luau literal. Backslash and the quote
-/// need escaping to stay inside the literal; the control characters `\n`, `\r`,
-/// and `\t` must be escaped too, or a filter like `-t $'foo\nbar'` would inject
-/// a raw newline and produce an unterminated string literal.
+/// Escapes a string for a single-quoted Luau literal, including `\0` and all
+/// other C0 control bytes so untrusted filter text cannot break string syntax.
 fn escape_luau(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\'', "\\'")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn sanitize(name: &str) -> String {

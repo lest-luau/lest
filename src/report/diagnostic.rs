@@ -7,7 +7,7 @@
 //! else in the crate — [`sentence`] is the one place they become sentences, so
 //! the same string can be a fatal error here and a running-log note elsewhere.
 
-use super::pretty::{paint, BOLD_RED, BOLD_YELLOW, DIM};
+use super::pretty::{BOLD_RED, BOLD_YELLOW, DIM, paint};
 
 /// Capitalizes a message fragment into the diagnostic voice: the first letter
 /// is uppercased and a single trailing period is stripped — a rendered
@@ -74,11 +74,15 @@ fn render_labeled(label: &str, code: &str, message: &str, color: bool) -> String
 /// mid-process, so this always agrees with `main`.
 fn stderr_color() -> bool {
     use std::io::IsTerminal;
-    let no_color = std::env::args()
-        .take_while(|a| a != "--")
-        .any(|a| a == "--no-color")
-        || std::env::var_os("NO_COLOR").is_some();
-    !no_color && std::io::stderr().is_terminal()
+    use std::sync::OnceLock;
+    static COLOR: OnceLock<bool> = OnceLock::new();
+    *COLOR.get_or_init(|| {
+        let no_color = std::env::args_os()
+            .take_while(|a| a != "--")
+            .any(|a| a == "--no-color")
+            || std::env::var_os("NO_COLOR").is_some();
+        !no_color && std::io::stderr().is_terminal()
+    })
 }
 
 /// Renders and prints a warning to stderr.

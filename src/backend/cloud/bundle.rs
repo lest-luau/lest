@@ -25,8 +25,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::resolve::{
-    normalize, scan_requires, scan_requires_spanned, ResolveError, Resolved, Resolver,
-    VirtualDataModel,
+    ResolveError, Resolved, Resolver, VirtualDataModel, normalize, scan_requires,
+    scan_requires_spanned,
 };
 
 use crate::error::ToolError;
@@ -219,7 +219,7 @@ impl SourceCache {
             Entry::Occupied(entry) => Ok(entry.into_mut().as_str()),
             Entry::Vacant(entry) => {
                 let source = std::fs::read_to_string(path).map_err(|e| {
-                    ToolError(format!(
+                    ToolError::new(format!(
                         "cannot read {} while bundling the cloud suite: {e}",
                         path.display()
                     ))
@@ -312,7 +312,7 @@ pub fn bundle_with_cache(
 
     let module_id = |path: &Path| -> Result<String, ToolError> {
         id_of.get(&normalize(path)).cloned().ok_or_else(|| {
-            ToolError(format!(
+            ToolError::new(format!(
                 "cannot bundle {} for the cloud suite: it is not in the computed require closure",
                 path.display()
             ))
@@ -380,7 +380,7 @@ fn emit_cloud_head(
     // closure is a bundler bug surfaced as a tool error, not a panic.
     let module_id = |path: &Path| -> Result<String, ToolError> {
         id_of.get(&normalize(path)).cloned().ok_or_else(|| {
-            ToolError(format!(
+            ToolError::new(format!(
                 "cannot bundle {} for the cloud suite: it is not in the computed require closure",
                 path.display()
             ))
@@ -483,7 +483,7 @@ fn emit_studio_head(
 
     let module_id = |path: &Path| -> Result<String, ToolError> {
         id_of.get(&normalize(path)).cloned().ok_or_else(|| {
-            ToolError(format!(
+            ToolError::new(format!(
                 "cannot bundle {} for the studio suite: it is not in the computed require closure",
                 path.display()
             ))
@@ -597,7 +597,7 @@ fn emit_gargantuan_head(
 
     let module_id = |path: &Path| -> Result<String, ToolError> {
         id_of.get(&normalize(path)).cloned().ok_or_else(|| {
-            ToolError(format!(
+            ToolError::new(format!(
                 "cannot bundle {} for the gargantuan suite: it is not in the computed require \
                  closure",
                 path.display()
@@ -948,7 +948,7 @@ fn write_module_factory(
     // and a path containing a newline would end the comment early and splice
     // whatever followed into the chunk as code.
     out.push_str(&format!(
-        "-- Module: {}\n__lest_modules['{id}'] = function ()\n",
+        "-- Module: {}\n__lest_modules['{id}'] = (function ()\n",
         luau_escape(label)
     ));
     out.push_str("\tlocal __map = {");
@@ -961,9 +961,6 @@ fn write_module_factory(
         out.push_str(&format!("['{}'] = '{target_id}'", luau_escape(arg)));
     }
     out.push_str("}\n");
-    // Rojo-mapped requires: arg → the DataModel path of the place instance to
-    // delegate to. Emitted even when empty so every factory has the same
-    // scaffolding shape.
     out.push_str("\tlocal __place = {");
     let mut first = true;
     for (arg, segments) in place_mappings {
@@ -979,16 +976,6 @@ fn write_module_factory(
         out.push_str(&format!("['{}'] = {{{path}}}", luau_escape(arg)));
     }
     out.push_str("}\n");
-    // The shim owns *string* requires only — those were resolvable at bundle
-    // time or they are a loud error, guarding the class of bug where a miss
-    // would silently load the wrong thing. The error names the requiring
-    // module: the argument value alone makes two call sites requiring the
-    // same bad string print identically, and the error's own position is a
-    // bundle coordinate no reader can use. A non-string argument (a
-    // ModuleScript Instance, a legacy asset id) is delegated to the engine's
-    // captured `require` and never enters `__lest_cache`: the native module
-    // cache must own place-module identity, or a spec and an in-place fixture
-    // requiring the same ModuleScript would see two copies.
     out.push_str(&format!(
         "\tlocal function require (spec)\n\
          \t\tlocal id = __map[spec]\n\
@@ -1003,35 +990,61 @@ fn write_module_factory(
          \t\t\treturn __lest_native_require(spec)\n\
          \t\tend\n\
          \t\terror('lest cloud bundle: unresolved require(' .. spec .. ') in {label}; string requires must resolve at bundle time, instance requires are delegated to the engine', 2)\n\
-         \tend\n",
+         \tend\n\
+         \treturn function (...)\n",
         label = luau_escape(label)
     ));
-    // The module body is inlined verbatim; its top-level `return` becomes the
-    // factory's return value. Recounting `out` per module is quadratic in
-    // principle, but bundles are a few hundred KB — not worth threading a
-    // running line counter through every push site to avoid.
     let start_line = count_newlines(out) + 1;
-    let line_count = count_newlines(source) + usize::from(!source.ends_with('\n'));
+    let line_count = count_newlines(source) + usize::from(!source.ends_with(['\n', '\r']));
     out.push_str(source);
     if !source.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str("end\n\n");
+    out.push_str("\tend\nend)()\n\n");
     (start_line, line_count)
 }
 
 fn count_newlines(text: &str) -> usize {
-    text.bytes().filter(|&b| b == b'\n').count()
+    let bytes = text.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            count += 1;
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if bytes[i] == b'\n' {
+            count += 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    count
 }
 
-/// Escapes a string for a single-quoted Luau literal (mirrors the runtime
-/// harness's escaping so control characters cannot break the generated chunk).
+/// Escapes a string for a single-quoted Luau literal, including `\0` and all
+/// C0 control characters so paths or labels cannot break generated syntax.
 fn luau_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\'', "\\'")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 const PRELUDE: &str = r#"-- Generated by lest — self-contained cloud bundle. Do not edit.
@@ -1223,11 +1236,13 @@ mod tests {
         // Protocol lines go through the writer, never bare `print`: on
         // engines with WriteToStdout that keeps the frame free of the
         // logger's decoration.
-        assert!(script.contains(
-            "__lest_write({sent} .. Encode.value(Sanitize.value(event))"
-                .replace("{sent}", "'@@LE' .. 'ST@@'")
-                .as_str()
-        ));
+        assert!(
+            script.contains(
+                "__lest_write({sent} .. Encode.value(Sanitize.value(event))"
+                    .replace("{sent}", "'@@LE' .. 'ST@@'")
+                    .as_str()
+            )
+        );
         assert!(script.contains("__lest_process:WriteToStdout(line, '\\n')"));
         assert!(!script.contains("print('@@LE' .. 'ST@@'"));
         // The padding fallback exists only for engines that cannot flush.

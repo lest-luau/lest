@@ -30,18 +30,18 @@ pub const DEFAULT_BASE: &str = "https://apis.roblox.com/cloud/v2";
 pub const PUBLISH_BASE: &str = "https://apis.roblox.com/universes/v1";
 
 /// One HTTP exchange. `body` is `Some` for POST, `None` for GET.
-pub struct HttpRequest {
+pub struct HttpRequest<'a> {
     pub method: Method,
     pub url: String,
-    pub body: Option<RequestBody>,
+    pub body: Option<RequestBody<'a>>,
 }
 
 /// What a POST carries. Task submission speaks JSON; a place upload is the
 /// `.rbxl`/`.rbxlx` file's raw bytes with their own media type.
-pub enum RequestBody {
+pub enum RequestBody<'a> {
     Json(String),
     Bytes {
-        bytes: Vec<u8>,
+        bytes: &'a [u8],
         content_type: &'static str,
     },
 }
@@ -98,11 +98,17 @@ pub struct UreqTransport {
 
 impl UreqTransport {
     pub fn new() -> Self {
-        UreqTransport {
-            agent: ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(60))
-                .build(),
-        }
+        let tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(60)))
+            .build()
+            .into();
+        UreqTransport { agent }
     }
 }
 
@@ -114,60 +120,69 @@ impl Default for UreqTransport {
 
 /// Reads `Retry-After`'s delta-seconds form off a response, ignoring the
 /// HTTP-date form and anything unparseable.
-fn retry_after_of(response: &ureq::Response) -> Option<Duration> {
+fn retry_after_of(response: &ureq::http::Response<ureq::Body>) -> Option<Duration> {
     response
-        .header("Retry-After")
+        .headers()
+        .get("Retry-After")
+        .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map(Duration::from_secs)
 }
 
+const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+
 impl Transport for UreqTransport {
     fn send(&self, request: HttpRequest, api_key: &str) -> Result<HttpResponse, ToolError> {
-        let req = match request.method {
-            Method::Get => self.agent.get(&request.url),
-            Method::Post => self.agent.post(&request.url),
-        }
-        .set("x-api-key", api_key);
-
-        let result = match request.body {
-            Some(RequestBody::Json(body)) => req
-                .set("Content-Type", "application/json")
-                .send_string(&body),
-            Some(RequestBody::Bytes {
-                bytes,
-                content_type,
-            }) => req.set("Content-Type", content_type).send_bytes(&bytes),
-            None => req.call(),
+        let result = match (request.method, request.body) {
+            (Method::Get, _) => self
+                .agent
+                .get(&request.url)
+                .header("x-api-key", api_key)
+                .call(),
+            (Method::Post, Some(RequestBody::Json(body))) => self
+                .agent
+                .post(&request.url)
+                .header("x-api-key", api_key)
+                .header("Content-Type", "application/json")
+                .send(body.as_str()),
+            (
+                Method::Post,
+                Some(RequestBody::Bytes {
+                    bytes,
+                    content_type,
+                }),
+            ) => self
+                .agent
+                .post(&request.url)
+                .header("x-api-key", api_key)
+                .header("Content-Type", content_type)
+                .send(bytes),
+            (Method::Post, None) => self
+                .agent
+                .post(&request.url)
+                .header("x-api-key", api_key)
+                .send_empty(),
         };
 
         match result {
-            Ok(response) => {
-                let status = response.status();
-                // Read headers before `into_string`, which consumes the response.
+            Ok(mut response) => {
+                let status = response.status().as_u16();
                 let retry_after = retry_after_of(&response);
-                let body = response.into_string().map_err(|e| {
-                    ToolError(format!("cannot read the Open Cloud response body: {e}"))
-                })?;
+                let body = response
+                    .body_mut()
+                    .with_config()
+                    .limit(MAX_RESPONSE_BYTES)
+                    .read_to_string()
+                    .map_err(|e| {
+                        ToolError::new(format!("cannot read the Open Cloud response body: {e}"))
+                    })?;
                 Ok(HttpResponse {
                     status,
                     body,
                     retry_after,
                 })
             }
-            // A non-2xx status is a normal outcome we want to inspect (the body
-            // carries Open Cloud's error JSON), not a transport failure.
-            Err(ureq::Error::Status(status, response)) => {
-                let retry_after = retry_after_of(&response);
-                let body = response.into_string().unwrap_or_default();
-                Ok(HttpResponse {
-                    status,
-                    body,
-                    retry_after,
-                })
-            }
-            Err(ureq::Error::Transport(t)) => {
-                Err(ToolError(format!("cannot reach Open Cloud: {t}")))
-            }
+            Err(e) => Err(ToolError::new(format!("cannot reach Open Cloud: {e}"))),
         }
     }
 }
@@ -266,44 +281,35 @@ impl<'a, T: Transport> Session<'a, T> {
         let mut delay = Duration::from_millis(600);
         let cap = Duration::from_secs(5);
         loop {
-            match self.submit_attempt(script) {
+            match self.submit_attempt(script, deadline) {
                 Ok(task) => return Ok(task),
                 Err(RequestFailure::Fatal(err)) => return Err(err),
                 Err(RequestFailure::Transient { error, retry_after }) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
-                        // Retrying past the deadline only delays the verdict;
-                        // the last transient error is the most useful report.
                         return Err(error);
                     }
-                    // One sleep per attempt — the backoff delay, or the
-                    // server's Retry-After when it asked for longer, never
-                    // both stacked — and never past the deadline.
-                    let wait = retry_after.map_or(delay, |requested| requested.max(delay));
-                    sleep(wait.min(remaining));
+                    let wait = retry_wait(delay, retry_after);
+                    if wait >= remaining {
+                        return Err(error);
+                    }
+                    sleep(wait);
                     delay = (delay * 2).min(cap);
                 }
             }
         }
     }
 
-    /// Uploads a place file as a new *saved* version of the session's place
-    /// and returns its version number, retrying transient failures against
-    /// `deadline` with the same rationale as [`submit`](Self::submit) — a
-    /// retried upload can at worst leave an extra saved version behind, while
-    /// a hard-failed CI run cannot be bounded by anything. `Saved` rather than
-    /// `Published` because the caller pins tasks to the returned version
-    /// anyway, so publishing would only touch what live players see.
     pub fn upload_place(
         &self,
-        bytes: Vec<u8>,
+        bytes: &[u8],
         content_type: &'static str,
         deadline: Instant,
     ) -> Result<u64, ToolError> {
         let mut delay = Duration::from_millis(600);
         let cap = Duration::from_secs(5);
         loop {
-            match self.upload_attempt(bytes.clone(), content_type) {
+            match self.upload_attempt(bytes, content_type) {
                 Ok(version) => return Ok(version),
                 Err(RequestFailure::Fatal(err)) => return Err(err),
                 Err(RequestFailure::Transient { error, retry_after }) => {
@@ -311,19 +317,20 @@ impl<'a, T: Transport> Session<'a, T> {
                     if remaining.is_zero() {
                         return Err(error);
                     }
-                    let wait = retry_after.map_or(delay, |requested| requested.max(delay));
-                    sleep(wait.min(remaining));
+                    let wait = retry_wait(delay, retry_after);
+                    if wait >= remaining {
+                        return Err(error);
+                    }
+                    sleep(wait);
                     delay = (delay * 2).min(cap);
                 }
             }
         }
     }
 
-    /// One upload attempt, classifying its failure so
-    /// [`upload_place`](Self::upload_place) can decide whether to try again.
     fn upload_attempt(
         &self,
-        bytes: Vec<u8>,
+        bytes: &[u8],
         content_type: &'static str,
     ) -> Result<u64, RequestFailure> {
         let url = format!(
@@ -343,18 +350,16 @@ impl<'a, T: Transport> Session<'a, T> {
                 },
                 self.api_key,
             )
-            .map_err(|error| RequestFailure::Transient {
-                error,
-                retry_after: None,
-            })?;
+            .map_err(classify_transport_error)?;
         if !(200..300).contains(&response.status) {
             let mut error = self.status_error("uploading the place file", &response);
-            // The Luau-execution scope does not cover publishing; the reader
-            // staring at a 401/403 needs the scope named, not just the status.
             if response.status == 401 || response.status == 403 {
-                error = ToolError(format!(
-                    "{error}\nuploading needs the universe-places write scope on the API key"
-                ));
+                error = ToolError::http_status(
+                    response.status,
+                    format!(
+                        "{error}\nuploading needs the universe-places write scope on the API key"
+                    ),
+                );
             }
             return Err(if is_retryable(response.status) {
                 RequestFailure::Transient {
@@ -368,12 +373,7 @@ impl<'a, T: Transport> Session<'a, T> {
         parse_version_number(&response.body).map_err(RequestFailure::Fatal)
     }
 
-    /// One submit attempt, classifying its failure so [`submit`](Self::submit)
-    /// can decide whether to try again.
-    fn submit_attempt(&self, script: &str) -> Result<Task, RequestFailure> {
-        // The version-scoped path is the same resource one level deeper; an
-        // unpinned session runs against the place's latest version, exactly as
-        // before pinning existed.
+    fn submit_attempt(&self, script: &str, deadline: Instant) -> Result<Task, RequestFailure> {
         let url = match self.place_version {
             Some(version) => format!(
                 "{DEFAULT_BASE}/universes/{}/places/{}/versions/{version}/luau-execution-session-tasks",
@@ -384,7 +384,15 @@ impl<'a, T: Transport> Session<'a, T> {
                 self.universe_id, self.place_id
             ),
         };
-        let body = serde_json::json!({ "script": script }).to_string();
+        let timeout_secs = deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .max(1);
+        let body = serde_json::json!({
+            "script": script,
+            "timeout": format!("{timeout_secs}s"),
+        })
+        .to_string();
         let response = self
             .transport
             .send(
@@ -395,11 +403,7 @@ impl<'a, T: Transport> Session<'a, T> {
                 },
                 self.api_key,
             )
-            // A transport-level blip is worth another attempt, same as a poll.
-            .map_err(|error| RequestFailure::Transient {
-                error,
-                retry_after: None,
-            })?;
+            .map_err(classify_transport_error)?;
         if !(200..300).contains(&response.status) {
             let error = self.status_error("submitting the execution task", &response);
             return Err(if is_retryable(response.status) {
@@ -428,12 +432,9 @@ impl<'a, T: Transport> Session<'a, T> {
                 },
                 self.api_key,
             )
-            // A transport-level failure (DNS, reset connection, read timeout) is
-            // exactly the kind of blip another poll fixes.
-            .map_err(|err| RequestFailure::Transient {
-                error: err,
-                retry_after: None,
-            })?;
+            // A transport-level failure (DNS, reset connection) is worth another
+            // poll; response body limit exceeded is fatal and won't shrink.
+            .map_err(classify_transport_error)?;
         if !(200..300).contains(&response.status) {
             let error = self.status_error("polling the execution task", &response);
             return Err(if is_retryable(response.status) {
@@ -490,14 +491,14 @@ impl<'a, T: Transport> Session<'a, T> {
 
         match task.state {
             TaskState::Complete => extract_results(&task.raw).ok_or_else(|| {
-                ToolError(format!(
+                ToolError::new(format!(
                     "the Open Cloud task completed but returned no output.results — logs:\n{}",
                     self.logs(&task.path)
                 ))
             }),
             TaskState::Failed | TaskState::Cancelled | TaskState::Unknown => {
                 let reason = task_error_message(&task.raw);
-                Err(ToolError(format!(
+                Err(ToolError::new(format!(
                     "Open Cloud Luau execution {} — {reason}\n--- task logs ---\n{}",
                     state_word(task.state),
                     self.logs(&task.path)
@@ -533,7 +534,7 @@ impl<'a, T: Transport> Session<'a, T> {
                     Some(err) => format!(" (last poll error: {err})"),
                     None => String::new(),
                 };
-                return Err(ToolError(format!(
+                return Err(ToolError::new(format!(
                     "the Open Cloud execution task did not finish within the deadline (last \
                      state: {}){reason} — logs:\n{}",
                     state_word(task.state),
@@ -545,11 +546,21 @@ impl<'a, T: Transport> Session<'a, T> {
             // would wait `delay + retry_after` for a single retry. And never
             // past the deadline: the loop must get back to the top to report
             // the timeout.
-            let wait = server_wait
-                .take()
-                .map_or(delay, |requested| requested.max(delay));
+            let wait = retry_wait(delay, server_wait.take());
             let remaining = deadline.saturating_duration_since(Instant::now());
-            sleep(wait.min(remaining));
+            if remaining.is_zero() || wait >= remaining {
+                let reason = match last_transient {
+                    Some(err) => format!(" (last poll error: {err})"),
+                    None => String::new(),
+                };
+                return Err(ToolError::new(format!(
+                    "the Open Cloud execution task did not finish within the deadline (last \
+                     state: {}){reason} — logs:\n{}",
+                    state_word(task.state),
+                    self.logs(&task.path)
+                )));
+            }
+            sleep(wait);
             delay = (delay * 2).min(cap);
             match self.poll_attempt(&task.path) {
                 Ok(next) => {
@@ -568,12 +579,72 @@ impl<'a, T: Transport> Session<'a, T> {
     }
 
     fn status_error(&self, action: &str, response: &HttpResponse) -> ToolError {
-        ToolError(format!(
-            "Open Cloud returned HTTP {} while {action}: {}",
+        ToolError::http_status(
             response.status,
-            response.body.trim()
-        ))
+            format!(
+                "Open Cloud returned HTTP {} while {action}: {}",
+                response.status,
+                response.body.trim()
+            ),
+        )
     }
+}
+
+fn classify_transport_error(error: ToolError) -> RequestFailure {
+    let lower = error.message.to_ascii_lowercase();
+    if lower.contains("limit") || lower.contains("too large") {
+        RequestFailure::Fatal(error)
+    } else {
+        RequestFailure::Transient {
+            error,
+            retry_after: None,
+        }
+    }
+}
+
+fn retry_wait(delay: Duration, retry_after: Option<Duration>) -> Duration {
+    // Respect explicit Retry-After: 0 instead of overriding it with backoff.
+    if let Some(requested) = retry_after {
+        return requested;
+    }
+    // Equal jitter: [delay/2, delay] derived from monotonic clock entropy.
+    let half = delay / 2;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u64);
+    let span = half.as_nanos() as u64;
+    if span == 0 {
+        delay
+    } else {
+        half + Duration::from_nanos(nanos % span)
+    }
+}
+
+fn validate_task_path(path: &str) -> Result<(), ToolError> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('?')
+        || path.contains('#')
+        || path.contains('\\')
+    {
+        return Err(ToolError::new(format!(
+            "the Open Cloud task response returned an invalid resource path: \"{path}\""
+        )));
+    }
+    for seg in path.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        {
+            return Err(ToolError::new(format!(
+                "the Open Cloud task response returned an invalid resource path: \"{path}\""
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Why one request attempt (a submit or a poll) failed, and whether trying
@@ -611,7 +682,7 @@ fn state_word(state: TaskState) -> &'static str {
 /// Cloud uses for the resource identifier (`path`, or the newer `name`).
 fn parse_task(body: &str) -> Result<Task, ToolError> {
     let raw: Value = serde_json::from_str(body).map_err(|e| {
-        ToolError(format!(
+        ToolError::new(format!(
             "the Open Cloud task response was not JSON: {e}\nbody: {body}"
         ))
     })?;
@@ -620,11 +691,12 @@ fn parse_task(body: &str) -> Result<Task, ToolError> {
         .and_then(Value::as_str)
         .or_else(|| raw.get("name").and_then(Value::as_str))
         .ok_or_else(|| {
-            ToolError(format!(
+            ToolError::new(format!(
                 "the Open Cloud task response is missing a resource path\nbody: {body}"
             ))
         })?
         .to_string();
+    validate_task_path(&path)?;
     let state = raw
         .get("state")
         .and_then(Value::as_str)
@@ -639,7 +711,7 @@ fn parse_version_number(body: &str) -> Result<u64, ToolError> {
         .ok()
         .and_then(|raw| raw.get("versionNumber").and_then(Value::as_u64))
         .ok_or_else(|| {
-            ToolError(format!(
+            ToolError::new(format!(
                 "the place upload succeeded but the response carries no versionNumber\nbody: {body}"
             ))
         })
@@ -877,7 +949,7 @@ mod tests {
         let session = Session::new(&transport, "key", "1", "2");
         let version = session
             .upload_place(
-                vec![1, 2, 3],
+                &[1, 2, 3],
                 "application/octet-stream",
                 Instant::now() + Duration::from_secs(5),
             )
@@ -903,7 +975,7 @@ mod tests {
         let session = Session::new(&transport, "key", "1", "2");
         let err = session
             .upload_place(
-                vec![1],
+                &[1],
                 "application/octet-stream",
                 Instant::now() + Duration::from_secs(5),
             )
@@ -922,7 +994,7 @@ mod tests {
         let session = Session::new(&transport, "key", "1", "2");
         let version = session
             .upload_place(
-                vec![1],
+                &[1],
                 "application/octet-stream",
                 Instant::now() + Duration::from_secs(30),
             )

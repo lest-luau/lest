@@ -29,18 +29,21 @@
 //! contract fails loudly through the same guards every backend carries.
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
+use super::process::{
+    ChildGuard, join_readers, snapshot_stderr_tail, spawn_stderr_reader, spawn_stdout_reader,
+};
+
 use crate::backend::cloud::bundle::{self, BundleInput, Head, SpecEntry};
-use crate::backend::runtime::{classify, is_done_framed, passthrough, Decoded};
-use crate::backend::{display_rel, EventSink, SuitePlan};
+use crate::backend::runtime::{Decoded, classify, is_done_framed, passthrough};
+use crate::backend::{EventSink, SuitePlan, display_rel};
 use crate::error::ToolError;
-use crate::report::{check_protocol_version, Event, Failure};
+use crate::report::{Event, Failure, check_protocol_version};
 
 /// Fixed allowance for the engine to boot (headless: no GPU, no window, but
 /// still SDL init and library setup) on top of the per-spec budgets.
@@ -103,78 +106,53 @@ pub fn run(plan: &SuitePlan, on_event: &mut EventSink) -> Result<(), ToolError> 
 
     let work_dir = plan.root.join(".lest");
     std::fs::create_dir_all(&work_dir)
-        .map_err(|e| ToolError(format!("cannot create {}: {e}", work_dir.display())))?;
-    let script_path = work_dir.join("gargantuan-run.luau");
+        .map_err(|e| ToolError::new(format!("cannot create {}: {e}", work_dir.display())))?;
+    static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let script_path = work_dir.join(format!("gargantuan-{}-{seq}.luau", std::process::id()));
     std::fs::write(&script_path, &built.script)
-        .map_err(|e| ToolError(format!("cannot write {}: {e}", script_path.display())))?;
+        .map_err(|e| ToolError::new(format!("cannot write {}: {e}", script_path.display())))?;
 
     let spec_count = u32::try_from(plan.specs.len().max(1)).unwrap_or(u32::MAX);
     let overall = BOOT_ALLOWANCE.saturating_add(budget.saturating_mul(spec_count));
 
-    let mut child = Command::new(&exe)
-        .arg("--script")
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--script")
         .arg(&script_path)
         .arg("--headless")
         .current_dir(&plan.root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                ToolError(format!(
-                    "cannot find `{}` — the engine has no releases yet, so build it from \
-                     source (https://github.com/teamfireworks/gargantuan) and point \
-                     `[gargantuan] binary` in lest.toml at the built executable",
-                    exe.display()
-                ))
-            } else {
-                ToolError(format!("cannot start {}: {e}", exe.display()))
-            }
-        })?;
-
-    let stdout = child.stdout.take().expect("stdout was piped");
-    let (tx, rx) = mpsc::channel::<std::io::Result<String>>();
-    let reader = std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            if tx.send(line).is_err() {
-                break;
-            }
+        .stderr(Stdio::piped());
+    let mut child = ChildGuard::spawn(&mut cmd).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ToolError::new(format!(
+                "cannot find `{}` — the engine has no releases yet, so build it from \
+                 source (https://github.com/teamfireworks/gargantuan) and point \
+                 `[gargantuan] binary` in lest.toml at the built executable",
+                exe.display()
+            ))
+        } else {
+            ToolError::new(format!("cannot start {}: {e}", exe.display()))
         }
-    });
+    })?;
 
-    // stderr streams to the terminal as it arrives and keeps a bounded tail:
-    // the engine logs errors there (a bundle that fails to load is one
-    // Critical line), and quoting that line beats a bare exit status.
-    let stderr = child.stderr.take().expect("stderr was piped");
-    let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let stderr_reader = {
-        let tail = Arc::clone(&stderr_tail);
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
-                eprintln!("{line}");
-                let mut tail = tail.lock().unwrap();
-                if tail.len() >= STDERR_TAIL_LINES {
-                    tail.remove(0);
-                }
-                tail.push(line);
-            }
-        })
-    };
+    let stdout = child.take_stdout().expect("stdout was piped");
+    let (rx, reader) = spawn_stdout_reader(stdout);
+    let stderr = child.take_stderr().expect("stderr was piped");
+    let (stderr_tail, stderr_reader) = spawn_stderr_reader(stderr, STDERR_TAIL_LINES);
 
     let deadline = Instant::now()
         .checked_add(overall)
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400));
 
-    type Readers = (std::thread::JoinHandle<()>, std::thread::JoinHandle<()>);
     let finish =
-        |mut child: Child, rx: mpsc::Receiver<std::io::Result<String>>, readers: Readers| {
-            let _ = child.kill();
-            let _ = child.wait();
+        |mut child: ChildGuard,
+         rx: std::sync::mpsc::Receiver<std::io::Result<String>>,
+         readers: (std::thread::JoinHandle<()>, std::thread::JoinHandle<()>)| {
+            child.terminate();
             drop(rx);
-            let _ = readers.0.join();
-            let _ = readers.1.join();
+            join_readers(readers);
         };
 
     let mut state = StreamState::new(plan);
@@ -194,7 +172,7 @@ pub fn run(plan: &SuitePlan, on_event: &mut EventSink) -> Result<(), ToolError> 
             },
             Ok(Err(err)) => {
                 finish(child, rx, (reader, stderr_reader));
-                return Err(ToolError(format!(
+                return Err(ToolError::new(format!(
                     "cannot read {} output: {err}",
                     exe.display()
                 )));
@@ -218,11 +196,13 @@ pub fn run(plan: &SuitePlan, on_event: &mut EventSink) -> Result<(), ToolError> 
         Ending::Done => {
             let grace = Instant::now() + EXIT_GRACE;
             loop {
-                // Keep draining (and discarding) the channel: an engine on
-                // the padding fallback prints ~1 KiB per unthrottled
-                // headless frame, and an undrained channel would buffer
-                // tens of megabytes across the grace.
-                while rx.try_recv().is_ok() {}
+                // Bound draining per tick so unthrottled padding output cannot
+                // starve the `try_wait()` and grace-deadline checks.
+                for _ in 0..256 {
+                    if rx.try_recv().is_err() {
+                        break;
+                    }
+                }
                 match child.try_wait() {
                     Ok(Some(_)) => break,
                     Ok(None) if Instant::now() >= grace => break,
@@ -245,13 +225,13 @@ pub fn run(plan: &SuitePlan, on_event: &mut EventSink) -> Result<(), ToolError> 
         Ending::Deadline => {
             finish(child, rx, (reader, stderr_reader));
             if !state.saw_protocol {
-                let tail = stderr_tail.lock().unwrap().join("\n  ");
+                let tail = snapshot_stderr_tail(&stderr_tail).join("\n  ");
                 let tail = if tail.is_empty() {
                     String::new()
                 } else {
                     format!("\n  {tail}")
                 };
-                return Err(ToolError(format!(
+                return Err(ToolError::new(format!(
                     "gargantuan never spoke the protocol within suite \"{}\"'s budget ({}s) — \
                      the bundle likely failed to load (the engine cannot exit on its own, so a \
                      load failure looks like silence); bundle kept at {}{tail}",
@@ -293,7 +273,7 @@ pub fn run(plan: &SuitePlan, on_event: &mut EventSink) -> Result<(), ToolError> 
             let status_text = status
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "killed".into());
-            let tail = stderr_tail.lock().unwrap().join("\n  ");
+            let tail = snapshot_stderr_tail(&stderr_tail).join("\n  ");
             let tail = if tail.is_empty() {
                 String::new()
             } else {
@@ -301,14 +281,14 @@ pub fn run(plan: &SuitePlan, on_event: &mut EventSink) -> Result<(), ToolError> 
             };
             if state.outcomes == 0 {
                 if state.saw_protocol {
-                    return Err(ToolError(format!(
+                    return Err(ToolError::new(format!(
                         "gargantuan ({status_text}) died mid-suite before any test finished \
                          in \"{}\" — bundle kept at {}{tail}",
                         plan.name,
                         script_path.display()
                     )));
                 }
-                return Err(ToolError(format!(
+                return Err(ToolError::new(format!(
                     "gargantuan exited ({status_text}) without running suite \"{}\" — the \
                      launch or the bundle load failed; bundle kept at {}{tail}",
                     plan.name,
@@ -344,7 +324,7 @@ pub fn run(plan: &SuitePlan, on_event: &mut EventSink) -> Result<(), ToolError> 
     // The same false-green guard every backend carries, disarmed under a
     // name filter (which legitimately selects zero tests).
     if state.outcomes == 0 && !plan.specs.is_empty() && plan.name_filter.is_none() {
-        return Err(ToolError(format!(
+        return Err(ToolError::new(format!(
             "gargantuan ran {} spec file(s) for suite \"{}\" but produced no test outcomes — \
              bundle kept at {}",
             plan.specs.len(),
@@ -370,17 +350,19 @@ enum Ending {
 
 /// Waits for the child, bounded by the run's own deadline — an engine that
 /// closed stdout but wedged instead of exiting must not hang the CLI.
-fn wait_bounded(child: &mut Child, deadline: Instant) -> Option<std::process::ExitStatus> {
+fn wait_bounded(child: &mut ChildGuard, deadline: Instant) -> Option<std::process::ExitStatus> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.terminate();
                 return None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => return None,
+            Err(_) => {
+                child.terminate();
+                return None;
+            }
         }
     }
 }
@@ -433,7 +415,7 @@ impl<'p> StreamState<'p> {
                         self.current_spec = Some(index);
                         Ok(Feed::Continue)
                     }
-                    None => Err(ToolError(format!(
+                    None => Err(ToolError::new(format!(
                         "gargantuan sent the spec-boundary marker \"{raw}\", which is not a \
                          1-based index into suite \"{}\"'s {} spec file(s) — the bundle and \
                          the CLI disagree about the spec list",
@@ -446,7 +428,7 @@ impl<'p> StreamState<'p> {
                 passthrough(leading);
                 self.saw_protocol = true;
                 let event = serde_json::from_str::<Event>(json).map_err(|err| {
-                    ToolError(format!(
+                    ToolError::new(format!(
                         "undecodable protocol line from gargantuan while running suite \
                          \"{}\": {err}",
                         self.plan.name
@@ -457,7 +439,7 @@ impl<'p> StreamState<'p> {
                 } = event
                 {
                     check_protocol_version(protocol_version).map_err(|mismatch| {
-                        ToolError(format!(
+                        ToolError::new(format!(
                             "framework/CLI protocol mismatch from gargantuan: {mismatch}"
                         ))
                     })?;
@@ -495,7 +477,7 @@ fn gargantuan_executable(plan: &SuitePlan) -> Result<PathBuf, ToolError> {
             if path.is_file() {
                 Ok(path.clone())
             } else {
-                Err(ToolError(format!(
+                Err(ToolError::new(format!(
                     "the configured [gargantuan] binary does not exist: {}",
                     path.display()
                 )))
@@ -523,6 +505,7 @@ mod tests {
             rojo_project: None,
             studio_executable: None,
             gargantuan_binary: None,
+            dotenv: std::collections::HashMap::new(),
         }
     }
 

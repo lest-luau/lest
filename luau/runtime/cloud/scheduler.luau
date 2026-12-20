@@ -70,6 +70,9 @@ export type RunResult = {
 function Scheduler.runSuite (run: () -> (), options: Options): RunResult
 	local task = options.task
 	local deadlineMs = options.deadlineMs or DEFAULT_DEADLINE_MS
+	if type(deadlineMs) ~= 'number' or deadlineMs ~= deadlineMs or deadlineMs <= 0 then
+		deadlineMs = DEFAULT_DEADLINE_MS
+	end
 	local deadlineSec = deadlineMs / 1000
 	local started = os.clock()
 
@@ -79,7 +82,8 @@ function Scheduler.runSuite (run: () -> (), options: Options): RunResult
 	local thread = task.spawn(function ()
 		local ok, err = pcall(run)
 		if not ok then
-			failure = tostring(err)
+			local strOk, text = pcall(tostring, err)
+			failure = if strOk and type(text) == 'string' then text else `<{type(err)}>`
 		end
 		done = true
 	end)
@@ -94,7 +98,10 @@ function Scheduler.runSuite (run: () -> (), options: Options): RunResult
 	if not done then
 		-- Suspended past its deadline: abandon it. `task.cancel` throws if the
 		-- thread is not cancellable, so guard it.
-		pcall(task.cancel, thread)
+		local cancelled = pcall(task.cancel, thread)
+		if not cancelled and failure == nil then
+			failure = 'timed out (thread could not be cancelled)'
+		end
 		return { timedOut = true, durationMs = durationMs, error = failure }
 	end
 

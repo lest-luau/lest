@@ -41,22 +41,16 @@ export type TestBody = () -> ()
 --- `it` is a callable table so the modifiers hang off it while the
 --- destructuring convention (`local describe, it = Lest.describe, Lest.it`)
 --- keeps working unchanged.
-export type It = typeof(setmetatable(
-	{} :: {
-		only: (name: string, fn: TestBody) -> (),
-		skip: (name: string, fn: TestBody?, reason: string?) -> (),
-		todo: (name: string) -> (),
-	},
-	{} :: { __call: (any, name: string, fn: TestBody) -> () }
-))
+export type It = typeof(setmetatable({}::{
+	only: (name: string, fn: TestBody) -> (),
+	skip: (name: string, fn: TestBody?, reason: string?) -> (),
+	todo: (name: string) -> (),
+}, {}::{ __call: (any, name: string, fn: TestBody) -> () }))
 
-export type Describe = typeof(setmetatable(
-	{} :: {
-		only: (name: string, body: () -> ()) -> (),
-		skip: (name: string, body: () -> ()) -> (),
-	},
-	{} :: { __call: (any, name: string, body: () -> ()) -> () }
-))
+export type Describe = typeof(setmetatable({}::{
+	only: (name: string, body: () -> ()) -> (),
+	skip: (name: string, body: () -> ()) -> (),
+}, {}::{ __call: (any, name: string, body: () -> ()) -> () }))
 
 type HookKind = 'beforeAll' | 'beforeEach' | 'afterEach' | 'afterAll'
 
@@ -118,11 +112,22 @@ end
 --- `errorMessage` in expect.luau: a structured assertion (or anything else
 --- carrying a `message` field) reports its real message rather than the
 --- `table: 0x...` that `tostring` would produce.
-local function errorText (err: any): string
-	if type(err) == 'table' and (err :: any).message ~= nil then
-		return tostring((err :: any).message)
+local function safeToString (value: any): string
+	local ok, text = pcall(tostring, value)
+	if ok and type(text) == 'string' then
+		return text
 	end
-	return tostring(err)
+	return `<{type(value)}>`
+end
+
+local function errorText (err: any): string
+	if type(err) == 'table' then
+		local message = rawget(err, 'message')
+		if message ~= nil then
+			return safeToString(message)
+		end
+	end
+	return safeToString(err)
 end
 
 --- Collects one describe block. `focus`/`skip` raise the corresponding depth
@@ -171,70 +176,82 @@ local function registerTest (api: string, name: string, fn: (() -> ())?, skip: b
 	-- `it.skip` inside a `describe.only` stays skipped rather than being pulled
 	-- into the focused set.
 	local inheritedSkip = skipDepth > 0
-	table.insert(registry, {
-		path = path,
-		scopePath = table.clone(scopeStack),
-		name = name,
-		fn = fn,
-		skip = skip or inheritedSkip,
-		reason = if reason ~= nil then reason elseif inheritedSkip then 'describe.skip' else nil,
-		focus = focus or focusDepth > 0,
-	})
+	table.insert(
+		registry,
+		{
+			path = path,
+			scopePath = table.clone(scopeStack),
+			name = name,
+			fn = fn,
+			skip = skip or inheritedSkip,
+			reason = if reason ~= nil then reason elseif inheritedSkip then 'describe.skip' else nil,
+			focus = focus or focusDepth > 0,
+		}
+	)
 end
 
-Lest.describe = setmetatable({
-	--- Focuses this block: when any test in the file is focused, only focused
-	--- tests run and the rest are reported as skipped.
-	only = function (name: string, body: () -> ())
-		enterDescribe('describe.only', name, body, true, false)
-	end,
-	--- Skips every test in this block. The bodies are still collected, so
-	--- names, nesting, and the duplicate-name guard behave normally.
-	skip = function (name: string, body: () -> ())
-		enterDescribe('describe.skip', name, body, false, true)
-	end,
-}, {
-	__call = function (_self: any, name: string, body: () -> ())
-		enterDescribe('describe', name, body, false, false)
-	end,
-}) :: Describe
+Lest.describe = setmetatable(
+	{
+		--- Focuses this block: when any test in the file is focused, only focused
+		--- tests run and the rest are reported as skipped.
+		only = function (name: string, body: () -> ())
+			enterDescribe('describe.only', name, body, true, false)
+		end,
+		--- Skips every test in this block. The bodies are still collected, so
+		--- names, nesting, and the duplicate-name guard behave normally.
+		skip = function (name: string, body: () -> ())
+			enterDescribe('describe.skip', name, body, false, true)
+		end,
+	},
+	{
+		__call = function (_self: any, name: string, body: () -> ())
+			enterDescribe('describe', name, body, false, false)
+		end,
+	}
+) :: Describe
 
-Lest.it = setmetatable({
-	--- Focuses this test; see `describe.only`. Focus is per spec file, which
-	--- falls out of one VM per file on the native backend.
-	only = function (name: string, fn: TestBody)
-		registerTest('it.only', name, fn, false, nil, true)
-	end,
-	--- Skipped test: registered so it is reported, never executed. An optional
-	--- `reason` rides on the `test_skip` event for reporters to show.
-	skip = function (name: string, fn: TestBody?, reason: string?)
-		registerTest('it.skip', name, fn, true, reason, false)
-	end,
-	--- A test that is planned but not written. Reported as skipped with the
-	--- reason `todo`; passing a body is an error rather than a silently
-	--- ignored implementation.
-	todo = function (name: string, ...: any)
-		if select('#', ...) > 0 then
-			error(`it.todo('{name}') takes no body — use it.skip to park a written test`, 0)
-		end
-		registerTest('it.todo', name, nil, true, 'todo', false)
-	end,
-}, {
-	__call = function (_self: any, name: string, fn: TestBody)
-		registerTest('it', name, fn, false, nil, false)
-	end,
-}) :: It
+Lest.it = setmetatable(
+	{
+		--- Focuses this test; see `describe.only`. Focus is per spec file, which
+		--- falls out of one VM per file on the native backend.
+		only = function (name: string, fn: TestBody)
+			registerTest('it.only', name, fn, false, nil, true)
+		end,
+		--- Skipped test: registered so it is reported, never executed. An optional
+		--- `reason` rides on the `test_skip` event for reporters to show.
+		skip = function (name: string, fn: TestBody?, reason: string?)
+			registerTest('it.skip', name, fn, true, reason, false)
+		end,
+		--- A test that is planned but not written. Reported as skipped with the
+		--- reason `todo`; passing a body is an error rather than a silently
+		--- ignored implementation.
+		todo = function (name: string, ...: any)
+			if select('#', ...) > 0 then
+				error(`it.todo('{name}') takes no body — use it.skip to park a written test`, 0)
+			end
+			registerTest('it.todo', name, nil, true, 'todo', false)
+		end,
+	},
+	{
+		__call = function (_self: any, name: string, fn: TestBody)
+			registerTest('it', name, fn, false, nil, false)
+		end,
+	}
+) :: It
 
 local function addHook (kind: HookKind, fn: () -> ())
 	assertNotRunning(kind)
 	nextHookSeq += 1
-	table.insert(hooks, {
-		kind = kind,
-		path = table.clone(pathStack),
-		scopePath = table.clone(scopeStack),
-		seq = nextHookSeq,
-		fn = fn,
-	})
+	table.insert(
+		hooks,
+		{
+			kind = kind,
+			path = table.clone(pathStack),
+			scopePath = table.clone(scopeStack),
+			seq = nextHookSeq,
+			fn = fn,
+		}
+	)
 end
 
 --- Runs once before the first test in the enclosing describe block. A failure
@@ -273,6 +290,7 @@ function Lest.reset ()
 	running = false
 	focusDepth = 0
 	skipDepth = 0
+	context.clear()
 end
 
 --- Runs a self-contained suite in isolation: saves the current registration,
@@ -312,9 +330,12 @@ function Lest.capture (register: () -> (), options: RunOptions?): { { [string]: 
 	local events: { { [string]: any } } = {}
 	local ok, err = pcall(function ()
 		register()
-		Lest.run(function (event)
-			table.insert(events, event)
-		end, options)
+		Lest.run(
+			function (event)
+				table.insert(events, event)
+			end,
+			options
+		)
 	end)
 
 	registry = savedRegistry
@@ -382,18 +403,21 @@ local function fullName (test: Test): string
 end
 
 local function toFailure (err: any): Failure
-	if type(err) == 'table' and (err :: any).__lestAssertion == true then
+	if type(err) == 'table' and rawget(err, '__lestAssertion') == true then
+		local msg = rawget(err, 'message')
+		local exp = rawget(err, 'expected')
+		local rec = rawget(err, 'received')
 		return {
 			type = 'assertion',
-			message = (err :: any).message,
-			expected = (err :: any).expected,
-			received = (err :: any).received,
+			message = if type(msg) == 'string' then msg else safeToString(msg),
+			expected = if exp == nil or type(exp) == 'string' then exp else safeToString(exp),
+			received = if rec == nil or type(rec) == 'string' then rec else safeToString(rec),
 		}
 	end
 	return {
 		type = 'error',
-		message = tostring(err),
-		trace = debug.traceback(nil, 2),
+		message = safeToString(err),
+		trace = debug.traceback(nil, 3),
 	}
 end
 
@@ -401,10 +425,13 @@ end
 --- because the traceback is only available before the stack unwinds.
 local function protectedCall (fn: () -> ()): Failure?
 	local failure: Failure? = nil
-	local ok = xpcall(fn, function (err)
-		failure = toFailure(err)
-		return err
-	end)
+	local ok = xpcall(
+		fn,
+		function (err)
+			failure = toFailure(err)
+			return err
+		end
+	)
 	-- The handler itself can raise — a thrown value with an erroring
 	-- `__tostring` blows up inside `toFailure` — leaving `failure` nil for a
 	-- call that genuinely failed. Inferring the outcome from `failure` alone
@@ -609,18 +636,21 @@ function Lest.run (emit: Emit, options: RunOptions?): (number, number, number)
 			end
 		end
 		local ascending = kind == 'beforeEach'
-		table.sort(found, function (a: Hook, b: Hook): boolean
-			if #a.scopePath ~= #b.scopePath then
-				if ascending then
-					return #a.scopePath < #b.scopePath
+		table.sort(
+			found,
+			function (a: Hook, b: Hook): boolean
+				if #a.scopePath ~= #b.scopePath then
+					if ascending then
+						return #a.scopePath < #b.scopePath
+					end
+					return #a.scopePath > #b.scopePath
 				end
-				return #a.scopePath > #b.scopePath
+				if ascending then
+					return a.seq < b.seq
+				end
+				return a.seq > b.seq
 			end
-			if ascending then
-				return a.seq < b.seq
-			end
-			return a.seq > b.seq
-		end)
+		)
 		return found
 	end
 

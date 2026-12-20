@@ -122,7 +122,8 @@ impl<W: Write> Pretty<W> {
         // A diff gets a legend — nothing on the `-`/`+` marks says which side
         // is the file and which is the run. Non-diff details (a duplicate
         // key's explanation, say) skip it.
-        if detail
+        let clean_detail = crate::fs_util::sanitize_terminal(detail);
+        if clean_detail
             .lines()
             .any(|line| line.starts_with("- ") || line.starts_with("+ "))
         {
@@ -422,6 +423,7 @@ fn indent(depth: usize) -> String {
 /// renders as e.g. `1000ms` — `[999.5, 1000)` rounds up and promotes to
 /// `1.00s`, and `[9.95, 10)` renders `10ms` rather than `10.0ms`.
 fn fmt_duration(ms: f64) -> String {
+    let ms = if ms.is_finite() && ms >= 0.0 { ms } else { 0.0 };
     if ms < 9.95 {
         format!("{ms:.1}ms")
     } else if ms < 999.5 {

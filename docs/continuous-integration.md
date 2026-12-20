@@ -135,7 +135,7 @@ For an LPM-pinned project, replace those two steps with:
 
 (`cargo install` compiles LPM on the runner — slower, but stock GitHub runners
 already carry the Rust toolchain. `lpm install` then brings in Lest alongside
-whatever `lune`/`lute` versions you've pinned, exactly as `rokit install` does
+whatever `lune`/`lute`/`zune` versions you've pinned, exactly as `rokit install` does
 from `rokit.toml`.)
 
 ```yaml

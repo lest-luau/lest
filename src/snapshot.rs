@@ -17,7 +17,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::report::{diff, parse_snapshots, serialize_snapshots, SnapshotFile, SnapshotSummary};
+use crate::report::{SnapshotFile, SnapshotSummary, diff, parse_snapshots, serialize_snapshots};
 
 use crate::error::ToolError;
 
@@ -163,6 +163,13 @@ impl SnapshotStore {
     /// every test ran; under `-t` or a watch-mode spec restriction it means
     /// "that test did not run this time", and pruning it under `-u` would
     /// delete live snapshots irrecoverably.
+    /// Marks the run as incomplete (e.g. aborted after a mid-run backend error)
+    /// so [`finish`](Self::finish) does not flag or prune untouched snapshots
+    /// as obsolete.
+    pub fn mark_filtered(&mut self) {
+        self.filtered = true;
+    }
+
     pub fn finish(&mut self) -> Result<SnapshotSummary, ToolError> {
         for (path, state) in self.files.iter_mut() {
             if !self.filtered {
@@ -201,20 +208,23 @@ fn snapshot_path(spec: &Path) -> PathBuf {
 fn load(path: &Path) -> Result<SnapshotFile, ToolError> {
     match std::fs::read_to_string(path) {
         Ok(text) => parse_snapshots(&text).map_err(|e| {
-            ToolError(format!(
+            ToolError::new(format!(
                 "cannot read snapshots from {}: {e}",
                 path.display()
             ))
         }),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(SnapshotFile::new()),
-        Err(err) => Err(ToolError(format!("cannot read {}: {err}", path.display()))),
+        Err(err) => Err(ToolError::new(format!(
+            "cannot read {}: {err}",
+            path.display()
+        ))),
     }
 }
 
 fn write(path: &Path, snapshots: &SnapshotFile) -> Result<(), ToolError> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
-            .map_err(|e| ToolError(format!("cannot create {}: {e}", dir.display())))?;
+            .map_err(|e| ToolError::new(format!("cannot create {}: {e}", dir.display())))?;
     }
     // An emptied file (all keys pruned) is removed rather than left as a stub.
     if snapshots.is_empty() {
@@ -222,16 +232,16 @@ fn write(path: &Path, snapshots: &SnapshotFile) -> Result<(), ToolError> {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
-                return Err(ToolError(format!(
+                return Err(ToolError::new(format!(
                     "cannot remove {}: {err}",
                     path.display()
-                )))
+                )));
             }
         }
         return Ok(());
     }
-    std::fs::write(path, serialize_snapshots(snapshots))
-        .map_err(|e| ToolError(format!("cannot write {}: {e}", path.display())))
+    crate::fs_util::atomic_write(path, serialize_snapshots(snapshots).as_bytes())
+        .map_err(|e| ToolError::new(format!("cannot write {}: {e}", path.display())))
 }
 
 #[cfg(test)]

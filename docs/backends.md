@@ -8,8 +8,9 @@ CI output — neither knows nor cares where a test ran.
 | Backend | Runs in | Coverage | Watch mode |
 | --- | --- | :---: | :---: |
 | [`native`](#native) | An embedded Luau VM inside the CLI | ✅ | ✅ |
-| [`lune`](#lune--lute) | A spawned `lune run` process | — | ✅ |
-| [`lute`](#lune--lute) | A spawned `lute run` process | — | ✅ |
+| [`lune`](#lune--lute--zune) | A spawned `lune run` process | — | ✅ |
+| [`lute`](#lune--lute--zune) | A spawned `lute run` process | — | ✅ |
+| [`zune`](#lune--lute--zune) | A spawned `zune run` process | — | ✅ |
 | [`cloud`](#cloud) | A real Roblox place via Open Cloud | — | — |
 | [`studio`](#studio) | A launched Roblox Studio | — | — |
 | [`gargantuan`](#gargantuan-experimental) | A spawned headless Gargantuan engine | — | — |
@@ -36,14 +37,14 @@ only one fast enough to sit under watch mode comfortably. Per-test timeouts come
 from the VM's interrupt callback, so a runaway loop is caught rather than
 hanging the run.
 
-It has no `@lune/*`, no `@lute/*`, and no engine APIs. A spec that requires one
+It has no `@lune/*`, no `@lute/*`, no `@zune/*`, and no engine APIs. A spec that requires one
 fails with a message naming the backend that has it, rather than a confusing
 resolution error.
 
-## lune / lute
+## lune / lute / zune
 
-One abstraction, two runtimes. Because the framework is pure Luau, it runs
-unmodified in both.
+One abstraction, three runtimes. Because the framework is pure Luau, it runs
+unmodified in all three.
 
 ```toml
 [suites.scripts]
@@ -53,13 +54,18 @@ backend = "lune"
 [suites.transforms]
 include = ["tests/lute/**/*.spec.luau"]
 backend = "lute"
+
+[suites.zune_scripts]
+include = ["tests/zune/**/*.spec.luau"]
+backend = "zune"
 ```
 
-The CLI generates a harness script into `.lest/`, spawns `lune run` or
-`lute run` on it, and decodes the protocol events the harness prints back into
+The CLI generates a harness script into `.lest/`, spawns `lune run`,
+`lute run`, or `zune run` on it, and decodes the protocol events the harness
+prints back into
 the same results bus every other backend feeds. Your tests get the *real*
 runtime APIs because they genuinely run in that runtime — there is no shim to
-drift out of date as Lune and Lute evolve.
+drift out of date as Lune, Lute, and Zune evolve.
 
 Events travel on stdout as sentinel-prefixed JSON lines, so test code that
 prints can't corrupt the stream; unprefixed output passes through as ordinary
@@ -83,7 +89,8 @@ The costs are real and worth knowing:
   ```
 
   (or with [rokit](https://github.com/rojo-rbx/rokit): `rokit add
-  lune-org/lune`, `rokit add luau-lang/lute`).
+  lune-org/lune`, `rokit add luau-lang/lute`, `rokit add
+  scythe-technology/zune` — see [zune.sh](https://zune.sh)).
 
 Lute's AST and filesystem APIs make a `lute` suite the natural home for testing
 code transforms and tooling scripts.
@@ -259,7 +266,7 @@ Roblox-shaped game engine scripted with Luau — a `game` DataModel,
 Instances, Signals, a `task` library. The gargantuan backend runs specs
 inside the real engine, headless: Lest bundles the suite (the same bundler
 as cloud and studio), spawns `gargantuan --script <bundle> --headless`, and
-decodes sentinel-framed events from its stdout with the lune/lute decoder (in bursts rather than live — the engine never flushes `print`).
+decodes sentinel-framed events from its stdout with the lune/lute/zune decoder (in bursts rather than live — the engine never flushes `print`).
 No emulation, per the usual rule — specs get the engine's actual Instances
 because they genuinely run in it.
 

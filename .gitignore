@@ -1,9 +1,10 @@
 # Rust build artifacts.
 /target
 
-# Any . files or folders that are not .gitignore, .github, or .luaurc.
+# Any . files or folders that are not .gitignore, .gitattributes, .github, or .luaurc.
 /.*
 !/.gitignore
+!/.gitattributes
 !/.github/
 !/.luaurc
 

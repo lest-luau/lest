@@ -69,7 +69,7 @@ than accepted and ignored.
 #### `--backend <BACKEND>`
 
 Force every selected suite onto one backend for this run: `native`, `lune`,
-`lute`, `cloud`, `studio`, or `gargantuan`. A debugging override — see
+`lute`, `zune`, `cloud`, `studio`, or `gargantuan`. A debugging override — see
 [Backends](backends.md#overriding-a-backend).
 
 #### `--forbid-only`
@@ -185,7 +185,7 @@ file's directory becomes the project root.
 ## `lest init`
 
 Creates `lest.toml` by asking a few questions, after detecting whatever it can
-infer — a rojo project file, `lune`/`lute` on `PATH`, existing spec files.
+infer — a rojo project file, `lune`/`lute`/`zune` on `PATH`, existing spec files.
 
 ```console
 $ lest init

@@ -2,8 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{
-    builtin_runtime, cache_key, cache_key_path, content_hash, eval_config_luau_aliases, hash_bytes,
-    normalize, resolve, DependencyGraph, ResolveError, Resolved, Runtime,
+    DependencyGraph, ResolveError, Resolved, Runtime, builtin_runtime, cache_key, cache_key_path,
+    content_hash, eval_config_luau_aliases, hash_bytes, normalize, resolve,
 };
 
 /// Writes `contents` to `rel` under `dir`, creating parent directories.
@@ -240,12 +240,12 @@ fn scan_requires_finds_literals_only() {
         local a = require('./a')
         local b = require("../b/mod")
         local c = require("@lune/fs")
-        -- require("./commented") still counts; over-matching is safe here
+        -- require("./commented") is skipped by the Luau lexer
         local dynamic = require(somePath)
         local notrequire = xrequire("./nope")
     "#;
     let found = crate::resolve::scan_requires(source);
-    assert_eq!(found, vec!["./a", "../b/mod", "@lune/fs", "./commented"]);
+    assert_eq!(found, vec!["./a", "../b/mod", "@lune/fs"]);
 }
 
 #[test]

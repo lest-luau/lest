@@ -54,23 +54,21 @@ local Collector = {}
 
 --- Creates a fresh collector with an empty buffer.
 function Collector.new (): Collector
-	local buffer: { Event } = {}
+	local eventsBuffer: { Event } = {}
 
-	local self = {} :: Collector
-
-	function self.emit (event: Event)
+	local function emit (event: Event)
 		-- Sanitize on ingest, not on return, so the buffer can never hold a
 		-- value that would later fail JSON encoding and lose the whole run.
-		table.insert(buffer, (sanitize.value(event) :: any) :: Event)
+		table.insert(eventsBuffer, (sanitize.value(event) :: any) :: Event)
 	end
 
-	function self.events (): { Event }
-		return buffer
+	local function events (): { Event }
+		return eventsBuffer
 	end
 
-	function self.tally (): Tally
+	local function tally (): Tally
 		local passed, failed, skipped, ended = 0, 0, 0, false
-		for _, event in buffer do
+		for _, event in eventsBuffer do
 			local kind = event.kind
 			if kind == 'test_pass' then
 				passed += 1
@@ -85,11 +83,16 @@ function Collector.new (): Collector
 		return { passed = passed, failed = failed, skipped = skipped, ended = ended }
 	end
 
-	function self.reset ()
-		table.clear(buffer)
+	local function reset ()
+		table.clear(eventsBuffer)
 	end
 
-	return self
+	return {
+		emit = emit,
+		events = events,
+		tally = tally,
+		reset = reset,
+	}
 end
 
 return Collector

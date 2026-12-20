@@ -17,8 +17,8 @@ use crate::config::{self, BackendKind, Config, Suite};
 use crate::error::ToolError;
 use crate::report::{paint, render_warning};
 use crate::{
-    changed, discover, run_suites, run_suites_with, select_suites, RunArgs, RunExtras, RunParams,
-    Severity,
+    RunArgs, RunExtras, RunParams, Severity, changed, discover, run_suites, run_suites_with,
+    select_suites,
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(200);
@@ -72,7 +72,7 @@ pub fn run(
     let (mut config, _) = config::load(config_path, root)?;
     let mut selected = watchable(select_suites(&config, suite_names, backend_override)?);
     if selected.is_empty() {
-        return Err(ToolError(
+        return Err(ToolError::new(
             "nothing to watch — every selected suite uses a backend watch cannot re-run (cloud, studio, or gargantuan)".to_string(),
         ));
     }
@@ -98,17 +98,17 @@ pub fn run(
         &run_params(args, &config, None, color),
     )?;
     if outcome.specs == 0 {
-        return Err(ToolError(crate::no_specs_message(&config)));
+        return Err(ToolError::new(crate::no_specs_message(&config)));
     }
     report_coverage(args, &config, &outcome, color, err_color);
     note_if_no_match(name_filter, &outcome, err_color);
 
     let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
     let mut watcher = notify::recommended_watcher(tx)
-        .map_err(|e| ToolError(format!("cannot start the file watcher: {e}")))?;
+        .map_err(|e| ToolError::new(format!("cannot start the file watcher: {e}")))?;
     watcher
         .watch(root, RecursiveMode::Recursive)
-        .map_err(|e| ToolError(format!("cannot watch {}: {e}", root.display())))?;
+        .map_err(|e| ToolError::new(format!("cannot watch {}: {e}", root.display())))?;
 
     print_banner(root, err_color);
 
@@ -121,9 +121,9 @@ pub fn run(
             // the watch backend died, not that the user asked to stop —
             // returning Ok here exited 0 while silently no longer watching.
             Err(_) => {
-                return Err(ToolError(
+                return Err(ToolError::new(
                     "cannot keep watching — the file watcher stopped unexpectedly".to_string(),
-                ))
+                ));
             }
         };
         let mut changed_set = HashSet::new();
@@ -136,8 +136,14 @@ pub fn run(
             &mut rescan,
             err_color,
         );
+        let debounce_start = std::time::Instant::now();
+        let max_wait = std::time::Duration::from_secs(1);
         loop {
-            match rx.recv_timeout(DEBOUNCE) {
+            let remaining = max_wait.saturating_sub(debounce_start.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(DEBOUNCE.min(remaining)) {
                 Ok(event) => collect_paths(
                     event,
                     root,
@@ -255,7 +261,7 @@ pub fn run(
             pre_discovered: pre_discovered.as_ref(),
             ..RunExtras::default()
         };
-        match run_suites_with(&config, root, &selected, &params, &extras) {
+        match run_suites_with(&config, root, &selected, &params, &extras, &HashMap::new()) {
             Ok(outcome) => {
                 report_coverage(args, &config, &outcome, color, err_color);
                 note_if_no_match(name_filter, &outcome, err_color);
@@ -324,10 +330,10 @@ fn print_error(err: &ToolError, color: bool) {
 /// passes through this state on the way to matching again — so the loop reports
 /// it and keeps watching.
 fn note_if_no_match(name_filter: Option<&str>, outcome: &crate::RunOutcome, color: bool) {
-    if let Some(filter) = name_filter {
-        if outcome.ran_nothing() {
-            print_error(&ToolError(crate::no_match_message(filter)), color);
-        }
+    if let Some(filter) = name_filter
+        && outcome.ran_nothing()
+    {
+        print_error(&ToolError::new(crate::no_match_message(filter)), color);
     }
 }
 
@@ -395,6 +401,12 @@ fn collect_paths(
         // The backend admits it dropped events; only a full re-run is safe.
         *rescan = true;
     }
+    if !matches!(
+        event.kind,
+        notify::EventKind::Create(_) | notify::EventKind::Modify(_) | notify::EventKind::Remove(_)
+    ) {
+        return;
+    }
     for path in event.paths {
         if !is_interesting(&path, root, names) {
             continue;
@@ -418,7 +430,18 @@ fn collect_paths(
 }
 
 fn is_interesting(path: &Path, root: &Path, names: &WatchNames) -> bool {
-    let rel = path.strip_prefix(root).unwrap_or(path);
+    let owned_rel;
+    let rel = if let Ok(r) = path.strip_prefix(root) {
+        r
+    } else {
+        let canon_root = crate::resolve::cache_key_path(root);
+        let canon_path = crate::resolve::cache_key_path(path);
+        owned_rel = canon_path
+            .strip_prefix(&canon_root)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| path.to_path_buf());
+        &owned_rel
+    };
     for component in rel.components() {
         let name = component.as_os_str().to_string_lossy();
         if IGNORED_DIRS.contains(&name.as_ref()) {

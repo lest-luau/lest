@@ -58,20 +58,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # stylua and selene are pinned in rokit.toml, so CI lints with the exact
-      # versions used locally. `--no-trust-check` is required in CI: rokit will
+      # larvae is pinned in rokit.toml, so CI formats and lints with the exact
+      # version used locally. `--no-trust-check` is required in CI: rokit will
       # not run untrusted tools non-interactively.
       - name: Install Rokit
         uses: CompeyDev/setup-rokit@v0.1.2
       - run: rokit install --no-trust-check
 
-      - name: stylua
-        run: stylua --check luau tests
+      - name: larvae fmt
+        run: larvae fmt --check luau tests
 
-      # selene excludes tests/engine (real Roblox globals, no std to check them
-      # against) via selene.toml.
-      - name: selene
-        run: selene luau tests
+      - name: larvae lint
+        run: larvae lint luau tests
 
   lest:
     name: lest (${{ matrix.os }})
@@ -94,8 +92,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # lune and lute (pinned in rokit.toml) back the lune-runtime and
-      # lute-runtime suites.
+      # lune, lute, and zune (pinned in rokit.toml) back the lune-runtime,
+      # lute-runtime, and zune-runtime suites.
       - name: Install Rokit
         uses: CompeyDev/setup-rokit@v0.1.2
       - run: rokit install --no-trust-check
@@ -107,7 +105,7 @@ jobs:
       # three OSes, which is where path-normalization differences
       # (Windows/macOS fold case, Linux does not) would surface.
       - name: lest
-        run: cargo run --locked -- run core coverage lune-runtime lute-runtime
+        run: cargo run --locked -- run core coverage snapshot lune-runtime lute-runtime zune-runtime
 
       # The engine suite executes server-side in Roblox's cloud, so one
       # platform's run proves it for all three — three runs would be three

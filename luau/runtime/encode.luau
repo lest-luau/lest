@@ -40,37 +40,44 @@ local function toValidUtf8 (s: string): string
 	return table.concat(parts)
 end
 
-local function escapeJson (s: string): string
-	s = toValidUtf8(s)
-	return (
-		s:gsub('[%c"\\]', function (c: string): string
-			if c == '"' then
-				return '\\"'
-			elseif c == '\\' then
-				return '\\\\'
-			elseif c == '\n' then
-				return '\\n'
-			elseif c == '\r' then
-				return '\\r'
-			elseif c == '\t' then
-				return '\\t'
-			end
-			return string.format('\\u%04x', string.byte(c))
-		end)
-	)
+local ESCAPE_MAP: { [string]: string } = {
+	['"'] = '\\"',
+	['\\'] = '\\\\',
+	['\n'] = '\\n',
+	['\r'] = '\\r',
+	['\t'] = '\\t',
+}
+for code = 0, 0x1F do
+	local ch = string.char(code)
+	if ESCAPE_MAP[ch] == nil then
+		ESCAPE_MAP[ch] = string.format('\\u%04x', code)
+	end
+end
+ESCAPE_MAP['\x7F'] = '\\u007f'
+
+local function safeKeyString (value: any): string
+	local ok, text = pcall(tostring, value)
+	if ok and type(text) == 'string' then
+		return text
+	end
+	return `<{type(value)}>`
 end
 
-local function encodeJson (value: any): string
+local MAX_JSON_DEPTH = 32
+
+local function escapeJson (s: string): string
+	s = toValidUtf8(s)
+	return (string.gsub(s, '[%c"\\]', ESCAPE_MAP))
+end
+
+local function encodeJson (value: any, seen: { [any]: boolean }?, depth: number?): string
+	local curDepth = depth or 0
 	local t = type(value)
 	if t == 'nil' then
 		return 'null'
 	elseif t == 'boolean' then
 		return tostring(value)
 	elseif t == 'number' then
-		-- JSON has no NaN or Infinity. On the cloud path a Luau table cannot
-		-- hold nil, so `null` is unrepresentable there; `0` is the substitute
-		-- every wire path can produce, so both paths emit `0` and backends
-		-- agree on the shape of the same pathological event.
 		if value ~= value or value == math.huge or value == -math.huge then
 			return '0'
 		end
@@ -78,36 +85,35 @@ local function encodeJson (value: any): string
 	elseif t == 'string' then
 		return '"' .. escapeJson(value) .. '"'
 	elseif t == 'table' then
-		-- A table is an array only when its keys are exactly 1..#value: the
-		-- ipairs walk below would silently drop any other key, so a mixed table
-		-- (`{1, 2, foo = 'bar'}`) encodes as an object instead. An empty table
-		-- encodes as an empty array — protocol objects always carry at least a
-		-- `kind`/`type` field, so empty can only mean an empty array (e.g. a
-		-- top-level test's path).
-		local arrayLength = #value
+		local activeSeen = seen or {}
+		if activeSeen[value] then
+			return '"<cycle>"'
+		end
+		if curDepth >= MAX_JSON_DEPTH then
+			return '"<max depth>"'
+		end
+		activeSeen[value] = true
+		local arrayLength = rawlen(value)
 		local keyCount = 0
 		local contiguous = true
 		for key in pairs(value) do
 			keyCount += 1
-			if type(key) ~= 'number' or key ~= math.floor(key) or key < 1 or key > arrayLength then
+			if contiguous and (type(key) ~= 'number' or key ~= math.floor(key) or key < 1 or key > arrayLength) then
 				contiguous = false
 			end
 		end
 		if keyCount == 0 or (contiguous and keyCount == arrayLength) then
-			local parts = {}
-			for _, item in ipairs(value) do
-				table.insert(parts, encodeJson(item))
+			local parts = table.create(arrayLength)
+			for i = 1, arrayLength do
+				parts[i] = encodeJson(rawget(value, i), activeSeen, curDepth + 1)
 			end
+			activeSeen[value] = nil
 			return '[' .. table.concat(parts, ',') .. ']'
 		end
-		-- Object: every key stringified (JSON objects hold only string keys).
-		-- Two distinct keys can stringify to the same text (1 and '1'), so a
-		-- collision takes a ` #n` suffix rather than emitting duplicate JSON
-		-- keys — the same rule as the cloud sanitizer.
-		local parts = {}
+		local parts = table.create(keyCount)
 		local taken: { [string]: boolean } = {}
 		for key, item in pairs(value) do
-			local keyString = tostring(key)
+			local keyString = safeKeyString(key)
 			if taken[keyString] then
 				local suffix = 2
 				while taken[`{keyString} #{suffix}`] do
@@ -116,8 +122,9 @@ local function encodeJson (value: any): string
 				keyString = `{keyString} #{suffix}`
 			end
 			taken[keyString] = true
-			table.insert(parts, '"' .. escapeJson(keyString) .. '":' .. encodeJson(item))
+			table.insert(parts, '"' .. escapeJson(keyString) .. '":' .. encodeJson(item, activeSeen, curDepth + 1))
 		end
+		activeSeen[value] = nil
 		return '{' .. table.concat(parts, ',') .. '}'
 	end
 	return '"<' .. t .. '>"'

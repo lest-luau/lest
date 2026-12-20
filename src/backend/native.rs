@@ -27,11 +27,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::report::{check_protocol_version, Event, Failure};
-use crate::resolve::{normalize, on_disk_spelling, Resolved, Resolver};
-use mlua::{chunk::Compiler, Error as LuaError, Function, Lua, Table, Value, VmState};
+use crate::report::{Event, Failure, check_protocol_version};
+use crate::resolve::{Resolved, Resolver, normalize, on_disk_spelling};
+use mlua::{Error as LuaError, Function, Lua, Table, Value, VmState, chunk::Compiler};
 
-use crate::backend::{display_rel, EventSink, SuitePlan};
+use crate::backend::{EventSink, SuitePlan, display_rel};
 use crate::error::ToolError;
 
 /// Per-file instrumentable line → hit count, aggregated for a whole run.
@@ -73,7 +73,7 @@ pub fn run(
     let results = if workers <= 1 {
         plan.specs
             .iter()
-            .map(|spec| run_spec_file(plan, spec))
+            .map(|spec| run_spec_caught(plan, spec))
             .collect::<Vec<_>>()
     } else {
         run_parallel(plan, workers)
@@ -87,7 +87,7 @@ pub fn run(
 
     for (spec, result) in plan.specs.iter().zip(results) {
         let (events, coverage) = result.map_err(|e| {
-            ToolError(format!(
+            ToolError::new(format!(
                 "cannot run {} on the native backend: {e}",
                 display_rel(spec, &plan.root)
             ))
@@ -98,7 +98,7 @@ pub fn run(
             } = event
             {
                 check_protocol_version(*protocol_version).map_err(|e| {
-                    ToolError(format!(
+                    ToolError::new(format!(
                         "framework/CLI protocol mismatch in {}: {e}",
                         display_rel(spec, &plan.root)
                     ))
@@ -121,7 +121,7 @@ pub fn run(
     // guard — the CLI reports the no-match case itself, with a message that
     // names the real cause instead of blaming the framework.
     if !plan.specs.is_empty() && outcomes == 0 && plan.name_filter.is_none() {
-        return Err(ToolError(format!(
+        return Err(ToolError::new(format!(
             "native suite \"{}\" ran {} spec file(s) but produced no test outcomes — the specs \
              likely registered nothing, or reached a second copy of lest/core",
             plan.name,
@@ -162,30 +162,16 @@ fn run_parallel(plan: &SuitePlan, workers: usize) -> Vec<SpecResult> {
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                let index = next.fetch_add(1, Ordering::SeqCst);
-                if index >= plan.specs.len() {
-                    break;
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= plan.specs.len() {
+                        break;
+                    }
+                    let result = run_spec_caught(plan, &plan.specs[index]);
+                    let mut slots = slots.lock().unwrap_or_else(PoisonError::into_inner);
+                    slots[index] = Some(result);
                 }
-                // A panic anywhere under `run_spec_file` (mlua, the resolver, a
-                // slice index) would otherwise unwind the worker, poison the
-                // mutex, and abort the whole process with exit 101 — no
-                // reporter footer, and every spec that already finished lost.
-                // Contained here it becomes one spec's tool error instead, and
-                // the exit-code policy still applies.
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_spec_file(plan, &plan.specs[index])
-                }))
-                .unwrap_or_else(|payload| {
-                    Err(ToolError(format!(
-                        "the native worker panicked: {}",
-                        panic_message(&*payload)
-                    )))
-                });
-                // Tolerate a poisoned mutex: another worker panicking must not
-                // discard the results this one just produced.
-                let mut slots = slots.lock().unwrap_or_else(PoisonError::into_inner);
-                slots[index] = Some(result);
             });
         }
     });
@@ -210,29 +196,63 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+const VM_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
+const INTERRUPT_SAMPLE_MASK: u32 = 0x3FF; // Check monotonic clock every 1024 ticks
+
+fn run_spec_caught(plan: &SuitePlan, spec: &Path) -> SpecResult {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_spec_file(plan, spec)))
+        .unwrap_or_else(|payload| {
+            Err(ToolError::new(format!(
+                "the native worker panicked: {}",
+                panic_message(&*payload)
+            )))
+        })
+}
+
+fn deadline_after(timeout: Duration) -> Instant {
+    Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400))
+}
+
 fn run_spec_file(plan: &SuitePlan, spec: &Path) -> SpecResult {
     let lua = Lua::new();
+    let _ = lua.set_memory_limit(VM_MEMORY_LIMIT_BYTES);
     if plan.coverage {
         // Statement-level coverage is enough for line hits and keeps the
         // recorded data small; expression coverage (level 2) is verbose.
         lua.set_compiler(Compiler::new().set_coverage_level(1));
     }
     let timeout = plan.timeout;
-    let deadline = Rc::new(Cell::new(Instant::now() + timeout));
+    let deadline = Rc::new(Cell::new(deadline_after(timeout)));
     // Timeout detection is this flag, never the error message text: a test
     // that raises the same phrase the interrupt uses must not be misreported
     // as a timeout, so only the interrupt path may arm it.
     let timed_out = Rc::new(Cell::new(false));
+    let in_test = Rc::new(Cell::new(false));
+    let ticks = Rc::new(Cell::new(0u32));
 
     {
         let deadline = Rc::clone(&deadline);
         let timed_out = Rc::clone(&timed_out);
+        let in_test = Rc::clone(&in_test);
+        let ticks = Rc::clone(&ticks);
         lua.set_interrupt(move |_| {
-            if Instant::now() >= deadline.get() {
-                // Defuse before erroring so the runner's bookkeeping after
-                // the failed test does not immediately trip the interrupt
-                // again; the next test_start re-arms it.
-                deadline.set(Instant::now() + Duration::from_secs(3600));
+            let n = ticks.get().wrapping_add(1);
+            ticks.set(n);
+            if timed_out.get() {
+                // Keep interrupting while still inside the timed-out test so a
+                // `pcall` inside the test cannot swallow the timeout and run
+                // for an hour.
+                if in_test.get() {
+                    return Err(LuaError::RuntimeError(format!(
+                        "test timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                return Ok(VmState::Continue);
+            }
+            if n & INTERRUPT_SAMPLE_MASK == 0 && Instant::now() >= deadline.get() {
                 timed_out.set(true);
                 return Err(LuaError::RuntimeError(format!(
                     "test timed out after {}ms",
@@ -275,14 +295,14 @@ fn run_spec_file(plan: &SuitePlan, spec: &Path) -> SpecResult {
                 Err(err) => Err(LuaError::runtime(err.to_string())),
             }
         })
-        .map_err(|e| ToolError(format!("cannot install require into the VM: {e}")))?
+        .map_err(|e| ToolError::new(format!("cannot install require into the VM: {e}")))?
     };
     lua.globals()
         .set("require", require)
-        .map_err(|e| ToolError(e.to_string()))?;
+        .map_err(|e| ToolError::new(e.to_string()))?;
 
     let core_value = load_module(&lua, &loader, &plan.core_entry).map_err(|e| {
-        ToolError(format!(
+        ToolError::new(format!(
             "cannot load lest/core from {}: {e}",
             plan.core_entry.display()
         ))
@@ -290,21 +310,21 @@ fn run_spec_file(plan: &SuitePlan, spec: &Path) -> SpecResult {
     let core = match core_value {
         Value::Table(table) => table,
         other => {
-            return Err(ToolError(format!(
+            return Err(ToolError::new(format!(
                 "lest/core returned a {} instead of a table",
                 other.type_name()
-            )))
+            )));
         }
     };
     core.get::<Function>("reset")
         .and_then(|f| f.call::<()>(()))
-        .map_err(|e| ToolError(format!("cannot reset lest/core: {e}")))?;
+        .map_err(|e| ToolError::new(format!("cannot reset lest/core: {e}")))?;
 
     let events: Rc<RefCell<Vec<Event>>> = Rc::new(RefCell::new(Vec::new()));
 
     // Collection phase: loading the spec registers its tests. A spec that
     // fails to load is a failing spec, not a broken tool.
-    deadline.set(Instant::now() + timeout);
+    deadline.set(deadline_after(timeout));
     if let Err(load_err) = load_module(&lua, &loader, spec) {
         events.borrow_mut().push(Event::TestFail {
             path: vec![display_rel(spec, &plan.root)],
@@ -324,35 +344,46 @@ fn run_spec_file(plan: &SuitePlan, spec: &Path) -> SpecResult {
         let events = Rc::clone(&events);
         let deadline = Rc::clone(&deadline);
         let timed_out = Rc::clone(&timed_out);
+        let in_test = Rc::clone(&in_test);
         lua.create_function(move |_, table: Table| {
             let event = event_from_table(&table).map_err(LuaError::runtime)?;
-            if matches!(event, Event::TestStart { .. }) {
-                deadline.set(Instant::now() + timeout);
-                // Disarm alongside the re-arm: a timeout an earlier test's
-                // pcall swallowed must not relabel a later, unrelated abort.
-                timed_out.set(false);
+            match event {
+                Event::TestStart { .. } => {
+                    deadline.set(deadline_after(timeout));
+                    timed_out.set(false);
+                    in_test.set(true);
+                }
+                Event::TestPass { .. } | Event::TestFail { .. } | Event::TestSkip { .. } => {
+                    in_test.set(false);
+                    timed_out.set(false);
+                    deadline.set(deadline_after(timeout));
+                }
+                _ => {}
             }
             events.borrow_mut().push(event);
             Ok(())
         })
-        .map_err(|e| ToolError(e.to_string()))?
+        .map_err(|e| ToolError::new(e.to_string()))?
     };
 
     let options = match &plan.name_filter {
         Some(filter) => {
-            let table = lua.create_table().map_err(|e| ToolError(e.to_string()))?;
+            let table = lua
+                .create_table()
+                .map_err(|e| ToolError::new(e.to_string()))?;
             table
                 .set("nameFilter", filter.as_str())
-                .map_err(|e| ToolError(e.to_string()))?;
+                .map_err(|e| ToolError::new(e.to_string()))?;
             Value::Table(table)
         }
         None => Value::Nil,
     };
 
-    deadline.set(Instant::now() + timeout);
+    deadline.set(deadline_after(timeout));
     // A timeout swallowed by a pcall during collection must not pre-arm the
     // flag before a single test has run.
     timed_out.set(false);
+    in_test.set(false);
     if let Err(err) = core
         .get::<Function>("run")
         .and_then(|f| f.call::<()>((emit, options)))
@@ -379,7 +410,7 @@ fn run_spec_file(plan: &SuitePlan, spec: &Path) -> SpecResult {
                 origin: None,
             });
         } else {
-            return Err(ToolError(format!("test run aborted: {message}")));
+            return Err(ToolError::new(format!("test run aborted: {message}")));
         }
     }
 
@@ -434,25 +465,27 @@ fn load_module(lua: &Lua, loader: &Loader, path: &Path) -> mlua::Result<Value> {
     // Windows editors love UTF-8 BOMs; the Luau parser does not.
     let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
 
+    struct StackGuard<'a>(&'a RefCell<Vec<PathBuf>>);
+    impl Drop for StackGuard<'_> {
+        fn drop(&mut self) {
+            self.0.borrow_mut().pop();
+        }
+    }
+
     loader.stack.borrow_mut().push(key.clone());
-    // Compile to a retainable function so coverage can be read back after the
-    // run; calling it runs the module body exactly as `eval` would.
-    let function = lua
+    let _stack_guard = StackGuard(&loader.stack);
+    let compiled = lua
         .load(source)
         .set_name(format!("@{}", path.display()))
         .into_function();
-    let result = function.and_then(|f| {
+    let result = compiled.and_then(|f| {
+        let value = f.call::<Value>(())?;
         if loader.coverage {
-            // Attribution is not identity: coverage display paths and the
-            // case-sensitive `[coverage] exclude` globs (`Packages/**`) need
-            // the on-disk spelling, so the folded key must never leak into
-            // the coverage map.
             let attribution = attribution_spelling(loader, &key, path);
-            loader.functions.borrow_mut().push((attribution, f.clone()));
+            loader.functions.borrow_mut().push((attribution, f));
         }
-        f.call::<Value>(())
+        Ok(value)
     });
-    loader.stack.borrow_mut().pop();
 
     let value = result?;
     loader.cache.borrow_mut().insert(key, value.clone());
@@ -570,6 +603,7 @@ fn get_bool(table: &Table, key: &str) -> Result<bool, String> {
 fn get_f64(table: &Table, key: &str) -> Result<f64, String> {
     table
         .get::<f64>(key)
+        .map(|v| if v.is_finite() { v } else { 0.0 })
         .map_err(|e| format!("event field \"{key}\": {e}"))
 }
 
@@ -583,7 +617,7 @@ fn get_path(table: &Table) -> Result<Vec<String>, String> {
     let path: Table = table
         .get("path")
         .map_err(|e| format!("event field \"path\": {e}"))?;
-    let mut segments = Vec::new();
+    let mut segments = Vec::with_capacity(path.raw_len());
     for segment in path.sequence_values::<String>() {
         segments.push(segment.map_err(|e| format!("event field \"path\": {e}"))?);
     }
@@ -634,6 +668,7 @@ mod tests {
             rojo_project: None,
             studio_executable: None,
             gargantuan_binary: None,
+            dotenv: HashMap::new(),
         };
         // On case-insensitive hosts, hand the loader a deliberately mangled
         // spelling — the filesystem still finds the file, and attribution must
@@ -696,6 +731,7 @@ mod tests {
             rojo_project: None,
             studio_executable: None,
             gargantuan_binary: None,
+            dotenv: HashMap::new(),
         };
         let (events, _coverage) = run_spec_file(&plan, &spec).unwrap();
         // The cycle surfaces as the spec's load failure — and it must be

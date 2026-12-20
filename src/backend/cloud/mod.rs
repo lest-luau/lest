@@ -22,14 +22,14 @@ pub mod api;
 pub mod bundle;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::report::{check_protocol_version, Event, Failure};
+use crate::report::{Event, Failure, check_protocol_version};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::backend::{display_rel, EventSink, SuitePlan};
+use crate::backend::{EventSink, SuitePlan, display_rel};
 use crate::config::PlaceTarget;
 use crate::error::ToolError;
 
@@ -48,9 +48,12 @@ pub fn run(
     target: &PlaceTarget,
     on_event: &mut EventSink,
 ) -> Result<(), ToolError> {
-    let api_key = api_key()?;
+    let api_key = api_key(&plan.dotenv)?;
     let (universe_id, place_id) = resolve_target(plan, target)?;
-    let place_file = target.file.as_ref().map(|file| plan.root.join(file));
+    let place_file = match target.file.as_ref() {
+        Some(file) => Some(resolve_contained_place_file(&plan.root, file)?),
+        None => None,
+    };
     let transport = UreqTransport::new();
     run_with_transport(
         plan,
@@ -114,7 +117,7 @@ fn run_with_transport<T: Transport>(
     let place_map = match &plan.rojo_project {
         Some(project) => Some(
             crate::resolve::VirtualDataModel::from_project_file(project)
-                .map_err(|e| ToolError(e.to_string()))?,
+                .map_err(|e| ToolError::new(e.to_string()))?,
         ),
         None => None,
     };
@@ -155,7 +158,7 @@ fn run_with_transport<T: Transport>(
 
         let results = session.run_script(&script, overall)?;
         let events = extract_events(&results).ok_or_else(|| {
-            ToolError(format!(
+            ToolError::new(format!(
                 "the cloud task for spec {name} returned no event array in output.results[0]"
             ))
         })?;
@@ -164,7 +167,7 @@ fn run_with_transport<T: Transport>(
             // Prefixless, context-in-sentence — one protocol error, one
             // spelling across backends (mirrors `backend::runtime`).
             let mut event: Event = serde_json::from_value(value).map_err(|e| {
-                ToolError(format!(
+                ToolError::new(format!(
                     "undecodable protocol event from the cloud task for spec {name}: {e}"
                 ))
             })?;
@@ -173,7 +176,7 @@ fn run_with_transport<T: Transport>(
             } = event
             {
                 check_protocol_version(protocol_version).map_err(|mismatch| {
-                    ToolError(format!(
+                    ToolError::new(format!(
                         "framework/CLI protocol mismatch in {name}: {mismatch}"
                     ))
                 })?;
@@ -199,7 +202,7 @@ fn run_with_transport<T: Transport>(
     // zero outcomes, so it disarms the guard and the CLI reports the no-match
     // case itself.
     if !plan.specs.is_empty() && outcomes == 0 && plan.name_filter.is_none() {
-        return Err(ToolError(format!(
+        return Err(ToolError::new(format!(
             "cloud suite \"{}\" ran {} spec file(s) but produced no test outcomes — the bundle \
              likely failed to load lest/core or the specs",
             plan.name,
@@ -251,6 +254,24 @@ struct UploadStamp {
 /// to stderr in the note voice — an upload can take a while, and a run
 /// pinned to a version the reader cannot see invites "which place did this
 /// even test?".
+fn resolve_contained_place_file(root: &Path, raw: &str) -> Result<PathBuf, ToolError> {
+    let candidate = Path::new(raw);
+    if candidate.is_absolute() {
+        return Err(ToolError::new(format!(
+            "invalid `[place] file` \"{raw}\" — must be a path relative to the project root"
+        )));
+    }
+    let joined = root.join(candidate);
+    let canon_root = crate::resolve::cache_key_path(root);
+    let canon_file = crate::resolve::cache_key_path(&joined);
+    if !canon_file.starts_with(&canon_root) {
+        return Err(ToolError::new(format!(
+            "invalid `[place] file` \"{raw}\" — path escapes the project root"
+        )));
+    }
+    Ok(joined)
+}
+
 fn ensure_place_version<T: Transport>(
     session: &Session<T>,
     place_file: &Path,
@@ -260,7 +281,7 @@ fn ensure_place_version<T: Transport>(
     deadline: Instant,
 ) -> Result<u64, ToolError> {
     let bytes = std::fs::read(place_file).map_err(|e| {
-        ToolError(format!(
+        ToolError::new(format!(
             "cannot read the place file {}: {e}",
             place_file.display()
         ))
@@ -273,14 +294,14 @@ fn ensure_place_version<T: Transport>(
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    if let Some(stamp) = stamps.targets.get(&key) {
-        if stamp.hash == hash {
-            crate::report::note_to_stderr(&format!(
-                "place file unchanged — tasks pinned to version {}",
-                stamp.version
-            ));
-            return Ok(stamp.version);
-        }
+    if let Some(stamp) = stamps.targets.get(&key)
+        && stamp.hash == hash
+    {
+        crate::report::note_to_stderr(&format!(
+            "place file unchanged — tasks pinned to version {}",
+            stamp.version
+        ));
+        return Ok(stamp.version);
     }
 
     // rojo builds XML places as `.rbxlx`; everything else is the binary form.
@@ -292,15 +313,16 @@ fn ensure_place_version<T: Transport>(
         "uploading {} as a new place version",
         display_rel(place_file, root)
     ));
-    let version = session.upload_place(bytes, content_type, deadline)?;
+    let version = session.upload_place(&bytes, content_type, deadline)?;
     crate::report::note_to_stderr(&format!(
         "saved place version {version} — tasks pinned to it"
     ));
 
     stamps.targets.insert(key, UploadStamp { hash, version });
     let write = std::fs::create_dir_all(root.join(".lest")).and_then(|()| {
-        // Unwrap is safe: UploadStamps is a string-keyed map of plain fields.
-        std::fs::write(&stamp_path, serde_json::to_string_pretty(&stamps).unwrap())
+        let json = serde_json::to_string_pretty(&stamps)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        crate::fs_util::atomic_write(&stamp_path, json.as_bytes())
     });
     if let Err(e) = write {
         // The upload itself succeeded; failing the run over bookkeeping would
@@ -377,19 +399,27 @@ fn remap_bundle_coordinates(text: &str, map: &bundle::SourceMap, root: &Path) ->
 
 /// Reads the Open Cloud API key from the environment. A missing key for a cloud
 /// run is a clear tool error with setup guidance — never a silent skip.
-fn api_key() -> Result<String, ToolError> {
+fn api_key(dotenv: &HashMap<String, String>) -> Result<String, ToolError> {
     for var in API_KEY_VARS {
         if let Ok(value) = std::env::var(var) {
-            if !value.trim().is_empty() {
-                return Ok(value);
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+        if let Some(value) = dotenv.get(var) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
             }
         }
     }
-    Err(ToolError(format!(
+    Err(ToolError::new(format!(
         "cloud backend needs an Open Cloud API key — set {} in your environment (or a .env file \
          at the project root). Create one at https://create.roblox.com/dashboard/credentials with \
-         the universe-places Luau-execution scope. The key is read from the environment only; it \
-         never belongs in lest.toml.",
+         the `universe.place.luau-execution-session:write` scope (and `universe-places:write` \
+         when uploading a place file). The key is read from the environment only; it never \
+         belongs in lest.toml.",
         API_KEY_VARS.join(" or ")
     )))
 }
@@ -398,7 +428,7 @@ fn api_key() -> Result<String, ToolError> {
 /// naming exactly what is missing.
 fn resolve_target(plan: &SuitePlan, target: &PlaceTarget) -> Result<(String, String), ToolError> {
     let missing = |field: &str| {
-        ToolError(format!(
+        ToolError::new(format!(
             "cloud suite \"{}\" is missing `{field}` — add it under [place] in lest.toml (or on \
              the suite as [suites.{}.place]). These are non-secret Roblox ids; find them in the \
              Creator Dashboard URL for your experience and place.",
@@ -407,9 +437,14 @@ fn resolve_target(plan: &SuitePlan, target: &PlaceTarget) -> Result<(String, Str
     };
     let universe = target
         .universe_id
-        .clone()
+        .as_ref()
+        .map(|id| id.as_str().to_string())
         .ok_or_else(|| missing("universe_id"))?;
-    let place = target.place_id.clone().ok_or_else(|| missing("place_id"))?;
+    let place = target
+        .place_id
+        .as_ref()
+        .map(|id| id.as_str().to_string())
+        .ok_or_else(|| missing("place_id"))?;
     Ok((universe, place))
 }
 
@@ -464,6 +499,7 @@ mod tests {
             rojo_project: None,
             studio_executable: None,
             gargantuan_binary: None,
+            dotenv: HashMap::new(),
         }
     }
 
@@ -498,9 +534,11 @@ mod tests {
         }
         assert_eq!(passes, 1);
         // Every event was attributed to the spec file.
-        assert!(seen_paths
-            .iter()
-            .all(|p| p.as_deref() == Some(spec.as_path())));
+        assert!(
+            seen_paths
+                .iter()
+                .all(|p| p.as_deref() == Some(spec.as_path()))
+        );
     }
 
     #[test]
@@ -698,6 +736,7 @@ mod tests {
             rojo_project: None,
             studio_executable: None,
             gargantuan_binary: None,
+            dotenv: HashMap::new(),
         };
         let mut sink = |_: Option<&Path>, _: &Event| {};
 
@@ -717,9 +756,11 @@ mod tests {
         let second = RoutedCloud::new();
         run_with_transport(&plan, &second, "key", "1", "2", Some(&place), &mut sink).unwrap();
         assert_eq!(second.upload_count(), 0);
-        assert!(second
-            .first_task_submit()
-            .contains("/places/2/versions/41/"));
+        assert!(
+            second
+                .first_task_submit()
+                .contains("/places/2/versions/41/")
+        );
 
         // Edited bytes: the hash misses and the upload happens again.
         std::fs::write(&place, b"binary place v2").unwrap();
@@ -760,6 +801,7 @@ mod tests {
             rojo_project: Some(root.join("default.project.json")),
             studio_executable: None,
             gargantuan_binary: None,
+            dotenv: HashMap::new(),
         };
         let transport = RoutedCloud::new();
         let mut sink = |_: Option<&Path>, _: &Event| {};
